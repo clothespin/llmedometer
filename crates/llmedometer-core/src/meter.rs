@@ -1,0 +1,151 @@
+//! The meter data model.
+//!
+//! The whole point of llmedometer is honesty about units. Subscription LLM
+//! plans rarely quote a fixed token ceiling, so we capture whatever a provider
+//! actually reports and express it in one of three shapes:
+//!
+//! * **window fraction** — `used_fraction` over a rolling window + reset time
+//!   (Anthropic's 5h / 7d windows),
+//! * **remaining count** — absolute `limit`/`remaining` in a unit (a metered
+//!   API), or
+//! * **balance** — a monetary/credit balance that *is* the limit (DeepSeek).
+//!
+//! A display module renders only what is present and never invents a number the
+//! provider didn't send.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+/// Coarse health of a provider's capacity right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Status {
+    /// Under limit, no warnings.
+    Active,
+    /// Near limit / early-warning threshold crossed.
+    Warning,
+    /// Currently rejected or over the limit.
+    RateLimited,
+    /// We couldn't determine the state (fetch failed, field missing).
+    Unknown,
+}
+
+impl Status {
+    /// Map a provider's `severity` string (Anthropic uses `normal`, etc.) onto
+    /// our enum. Unknown severities degrade to `Active` rather than failing.
+    pub fn from_severity(s: &str) -> Self {
+        match s.to_ascii_lowercase().as_str() {
+            "normal" | "active" | "allowed" => Self::Active,
+            "warning" | "allowed_warning" | "near_limit" => Self::Warning,
+            "rejected" | "rate_limited" | "rate_limit" | "over" | "exceeded" => {
+                Self::RateLimited
+            }
+            _ => Self::Active,
+        }
+    }
+}
+
+/// What a provider actually measures. Honesty about units is the point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Unit {
+    /// Pure window fraction, no absolute unit (Anthropic utilization).
+    Fraction,
+    /// Absolute tokens.
+    Tokens,
+    /// Absolute requests.
+    Requests,
+    /// Monetary / credit balance.
+    Balance,
+}
+
+/// One rolling-window reading.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WindowReading {
+    /// Human label, e.g. "5-hour session", "7-day week".
+    pub label: String,
+    /// Normalized to `0.0..=1.0` (may exceed 1.0 if over the limit).
+    pub used_fraction: f64,
+    /// When this window resets, if the provider says so.
+    pub reset_at: Option<DateTime<Utc>>,
+    /// The unit this window is expressed in.
+    pub unit: Unit,
+    /// The raw provider value, kept for transparency (e.g. Anthropic reports
+    /// `utilization` as a percent, 0–100).
+    pub raw: Option<f64>,
+    /// True when this is the binding constraint the provider flagged.
+    pub is_binding: bool,
+}
+
+impl WindowReading {
+    /// `percent` is the provider's 0–100 figure (e.g. Anthropic `utilization`).
+    pub fn from_percent(
+        label: impl Into<String>,
+        percent: f64,
+        reset_at: Option<DateTime<Utc>>,
+        is_binding: bool,
+    ) -> Self {
+        Self {
+            label: label.into(),
+            used_fraction: percent / 100.0,
+            reset_at,
+            unit: Unit::Fraction,
+            raw: Some(percent),
+            is_binding,
+        }
+    }
+}
+
+/// A monetary / credit balance that *is* the limit (no window, no reset).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BalanceReading {
+    pub total: f64,
+    /// Split out by the provider when available (e.g. DeepSeek granted vs top-up).
+    pub granted: Option<f64>,
+    pub topped_up: Option<f64>,
+    /// ISO-4217 code or symbol, e.g. "USD".
+    pub symbol: String,
+    /// Optional user-configured denominator so a gauge can show a fraction.
+    pub budget: Option<f64>,
+}
+
+/// What this provider can report. Lets displays render only what exists.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Capabilities {
+    pub reports_fraction: bool,
+    pub reports_counts: bool,
+    pub reports_balance: bool,
+    pub reports_reset_time: bool,
+    pub reports_binding: bool,
+}
+
+/// The single unit of output from any provider: "here's where you are now."
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeterReading {
+    /// Stable provider id (matches `Provider::id`).
+    pub provider: String,
+    /// Human name (e.g. "Anthropic (Claude Max)").
+    pub display_name: String,
+    /// When we fetched this.
+    pub fetched_at: DateTime<Utc>,
+    /// One or more windows (Anthropic: 5h + 7d). Empty for balance-only.
+    pub windows: Vec<WindowReading>,
+    /// Present when the provider reports a balance (DeepSeek).
+    pub balance: Option<BalanceReading>,
+    pub status: Status,
+    /// Free-form provider notes ("overage disabled: out_of_credits", ...).
+    pub notes: Vec<String>,
+    /// What this provider can report (copied from `Provider::capabilities`).
+    pub capabilities: Capabilities,
+}
+
+impl MeterReading {
+    /// The most-consumed window, if any — the number a gauge should lead with.
+    pub fn headline_window(&self) -> Option<&WindowReading> {
+        // Prefer the provider-flagged binding window, else the largest.
+        self.windows.iter().find(|w| w.is_binding)
+            .or_else(|| {
+                self.windows
+                    .iter()
+                    .max_by(|a, b| a.used_fraction.total_cmp(&b.used_fraction))
+            })
+    }
+}

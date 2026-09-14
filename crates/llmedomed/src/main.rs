@@ -1,0 +1,196 @@
+//! llmedomed — the llmedometer binary.
+//!
+//! Loads config, resolves provider credentials, polls each provider's real
+//! usage surface, and renders the snapshot through the enabled display modules
+//! (console, and tray when built with `--features tray`).
+
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use clap::Parser;
+use llmedometer_core::config::{Config, ProviderCfg};
+use llmedometer_core::provider::FetchContext;
+use llmedometer_core::store::MeterStore;
+use llmedometer_providers::registry;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "llmedomed",
+    version,
+    about = "At-a-glance usage meter for subscription LLM providers"
+)]
+struct Cli {
+    /// Path to a TOML config file. If omitted, uses built-in defaults
+    /// (Anthropic, auto-detected from `~/.claude/.credentials.json`).
+    #[arg(short, long)]
+    config: Option<std::path::PathBuf>,
+
+    /// Print once and exit (default).
+    #[arg(short, long, conflicts_with = "watch")]
+    once: bool,
+
+    /// Watch mode: refresh in place every `refresh_secs`.
+    #[arg(short, long)]
+    watch: bool,
+
+    /// Disable ANSI color (auto-disabled when stdout is not a TTY).
+    #[arg(long)]
+    no_color: bool,
+
+    /// Print the raw snapshot as JSON and exit (useful for scripting).
+    #[arg(long)]
+    json: bool,
+
+    /// Refresh interval in seconds (watch mode).
+    #[arg(short = 'i', long, default_value_t = 30)]
+    interval: u64,
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    let mut cfg = load_config(cli.config.as_deref(), cli.interval)?;
+    if !cli.no_color && std::env::var("NO_COLOR").is_ok() {
+        cfg.general.no_color = true;
+    }
+
+    let providers = registry::from_config(&cfg);
+    if providers.is_empty() {
+        bail!("no providers enabled (add one to config or log in to Claude Code)");
+    }
+
+    let ctx = FetchContext::new(
+        "llmedomed/0.1 (+https://github.com/llmedomed)".to_string(),
+    )
+    .unwrap();
+    let store = MeterStore::new();
+
+    if cli.json {
+        let mut readings = Vec::new();
+        for np in &providers {
+            match np.provider.fetch(&ctx) {
+                Ok(r) => readings.push(r),
+                Err(e) => {
+                    eprintln!("llmedomed: {} — {e}", np.provider.name());
+                }
+            }
+        }
+        println!("{}", serde_json::to_string_pretty(&readings)?);
+        return Ok(());
+    }
+
+    let opts = llmedometer_console::RenderOpts {
+        color: !cfg.general.no_color
+            && std::io::IsTerminal::is_terminal(&std::io::stdout()),
+    };
+
+    let mut backoff: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+
+    // First render.
+    fetch_into(&providers, &ctx, &store, &mut backoff)?;
+    print_snapshot(&store, opts);
+
+    if cli.once || !cli.watch {
+        return Ok(());
+    }
+
+    // Watch loop.
+    let interval = Duration::from_secs(cfg.general.refresh_secs.max(1));
+    println!(
+        "\n(watching — refresh every {}s; Ctrl-C to quit)\n",
+        interval.as_secs()
+    );
+    loop {
+        // Per-provider backoff after a rate-limit (the usage endpoint 429s
+        // aggressively and stays 429 for a long time — see the README note).
+        let mut wait = interval;
+        for np in &providers {
+            if let Some(n) = backoff.get(np.id.as_str()).copied() {
+                let extra = Duration::from_secs(30u64.saturating_mul(1u64 << (n.min(5))));
+                if extra > wait {
+                    wait = extra;
+                }
+            }
+        }
+        std::thread::sleep(wait);
+        fetch_into(&providers, &ctx, &store, &mut backoff)?;
+        // Clear the screen for a clean in-place update.
+        print!("\x1b[2J\x1b[H");
+        print_snapshot(&store, opts);
+    }
+}
+
+/// Fetch every provider and write results into the store. Failures are recorded
+/// per-provider (degrade, don't crash). Rate-limited providers get a backoff
+/// bump so the next cycle waits longer.
+fn fetch_into(
+    providers: &[llmedometer_providers::registry::NamedProvider],
+    ctx: &FetchContext,
+    store: &MeterStore,
+    backoff: &mut std::collections::HashMap<String, u32>,
+) -> Result<()> {
+    for np in providers {
+        match np.provider.fetch(ctx) {
+            Ok(reading) => {
+                backoff.insert(np.id.clone(), 0);
+                store.insert(np.id.as_str(), reading);
+            }
+            Err(e) => {
+                if matches!(e, llmedometer_core::provider::ProviderError::RateLimited(_)) {
+                    let n = backoff.get(np.id.as_str()).copied().unwrap_or(0);
+                    backoff.insert(np.id.clone(), (n + 1).min(6));
+                }
+                // Record a degraded reading so the display shows "offline".
+                let reading = degraded_reading(np, e);
+                store.insert(np.id.as_str(), reading);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn degraded_reading(
+    np: &llmedometer_providers::registry::NamedProvider,
+    e: llmedometer_core::provider::ProviderError,
+) -> llmedometer_core::meter::MeterReading {
+    use llmedometer_core::meter::{Capabilities, MeterReading, Status};
+    MeterReading {
+        provider: np.id.clone(),
+        display_name: np.provider.name(),
+        fetched_at: chrono::Utc::now(),
+        windows: vec![],
+        balance: None,
+        status: Status::Unknown,
+        notes: vec![format!("fetch failed: {e}")],
+        capabilities: Capabilities::default(),
+    }
+}
+
+fn print_snapshot(store: &MeterStore, opts: llmedometer_console::RenderOpts) {
+    let readings = store.snapshot();
+    let text = llmedometer_console::render(&readings, opts);
+    println!("{text}");
+}
+
+/// Load config from a TOML file if given, else sensible defaults.
+fn load_config(path: Option<&std::path::Path>, interval: u64) -> Result<Config> {
+    let mut cfg = Config {
+        general: llmedometer_core::config::GeneralCfg {
+            refresh_secs: interval,
+            console: true,
+            tray: false,
+            watch: false,
+            no_color: false,
+        },
+        providers: vec![ProviderCfg::Anthropic(
+            llmedometer_core::config::AnthropicCfg::default(),
+        )],
+    };
+
+    if let Some(p) = path {
+        let raw = std::fs::read_to_string(p).with_context(|| format!("reading config {p:?}"))?;
+        let parsed: Config = toml::from_str(&raw).with_context(|| format!("parsing {p:?}"))?;
+        cfg = parsed;
+    }
+    Ok(cfg)
+}

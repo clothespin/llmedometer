@@ -1,0 +1,111 @@
+//! Configuration types. Parsed from TOML in the binary; held as plain data here
+//! so it's testable and reusable.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GeneralCfg {
+    /// Poll interval in seconds.
+    pub refresh_secs: u64,
+    /// Enable the console one-shot / watch module.
+    pub console: bool,
+    /// Enable the tray gauge module (build with the `tray` feature).
+    pub tray: bool,
+    /// Re-render in place (watch) instead of printing once.
+    pub watch: bool,
+    /// Disable ANSI color (auto-disabled when stdout is not a TTY).
+    pub no_color: bool,
+}
+
+impl Default for GeneralCfg {
+    fn default() -> Self {
+        Self {
+            refresh_secs: 30,
+            console: true,
+            tray: false,
+            watch: false,
+            no_color: false,
+        }
+    }
+}
+
+/// Anthropic (Claude Pro/Max subscription) configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AnthropicCfg {
+    /// Explicit OAuth access token. Overrides the credentials file.
+    pub token: Option<String>,
+    /// Path to a Claude Code credentials file (default `~/.claude/.credentials.json`).
+    pub credentials_path: Option<String>,
+    /// Base URL override (default `https://api.anthropic.com`).
+    pub base_url: Option<String>,
+}
+
+impl Default for AnthropicCfg {
+    fn default() -> Self {
+        Self {
+            token: None,
+            credentials_path: None,
+            base_url: None,
+        }
+    }
+}
+
+/// OpenAI (ChatGPT subscription / API) configuration. MVP: not wired up.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OpenAiCfg {
+    pub access_token: Option<String>,
+    pub account_id: Option<String>,
+    pub api_key: Option<String>,
+}
+impl Default for OpenAiCfg {
+    fn default() -> Self {
+        Self {
+            access_token: None,
+            account_id: None,
+            api_key: None,
+        }
+    }
+}
+
+/// DeepSeek (prepaid balance) configuration. MVP: not wired up.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeepSeekCfg {
+    pub api_key: Option<String>,
+    /// Optional budget denominator so the gauge shows a fraction.
+    pub budget_usd: Option<f64>,
+}
+impl Default for DeepSeekCfg {
+    fn default() -> Self {
+        Self { api_key: None, budget_usd: None }
+    }
+}
+
+/// One configured provider.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProviderCfg {
+    Anthropic(AnthropicCfg),
+    OpenAi(OpenAiCfg),
+    DeepSeek(DeepSeekCfg),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub general: GeneralCfg,
+    /// Providers to enable and their config.
+    pub providers: Vec<ProviderCfg>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            general: GeneralCfg::default(),
+            providers: Vec::new(),
+        }
+    }
+}

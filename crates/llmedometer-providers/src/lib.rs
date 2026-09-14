@@ -1,0 +1,8 @@
+//! # llmedometer-providers
+//!
+//! One module per provider, each implementing `llmedometer_core::Provider`
+//! against that provider's real data surface. `registry.rs` turns config into
+//! a list of live providers.
+
+pub mod anthropic;
+pub mod registry;

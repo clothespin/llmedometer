@@ -1,0 +1,71 @@
+//! Turn a `Config` into a list of live `Provider`s.
+//!
+//! This is the extension seam at the config level: add a new provider by (1)
+//! adding a `ProviderCfg` variant in core, (2) writing its provider module, and
+//! (3) matching on it here.
+
+use std::sync::Arc;
+
+use llmedometer_core::config::{Config, ProviderCfg};
+use llmedometer_core::provider::Provider;
+
+use crate::anthropic::AnthropicProvider;
+
+/// A named provider, ready to `fetch`.
+pub struct NamedProvider {
+    pub id: String,
+    pub provider: Box<dyn Provider>,
+}
+
+impl NamedProvider {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+/// Build providers from config. Providers that can't be authenticated are
+/// skipped (with a warning to stderr) so one missing credential never blocks the
+/// others.
+pub fn from_config(cfg: &Config) -> Vec<NamedProvider> {
+    let mut out = Vec::new();
+    for p in &cfg.providers {
+        match p {
+            ProviderCfg::Anthropic(acfg) => {
+                match AnthropicProvider::resolve_token(acfg) {
+                    Ok(token) => {
+                        let prov = AnthropicProvider::new(
+                            token,
+                            acfg.base_url.clone(),
+                            Some("Anthropic (Claude Max)".to_string()),
+                        );
+                        out.push(NamedProvider {
+                            id: prov.id().to_string(),
+                            provider: Box::new(prov),
+                        });
+                    }
+                    Err(e) => {
+                        eprintln!("llmedometer: skipping Anthropic — {e}");
+                    }
+                }
+            }
+            ProviderCfg::OpenAi(_) => {
+                eprintln!(
+                    "llmedometer: OpenAI provider is not implemented yet (MVP scope is \
+                     Anthropic); skipping"
+                );
+            }
+            ProviderCfg::DeepSeek(_) => {
+                eprintln!(
+                    "llmedometer: DeepSeek provider is not implemented yet (MVP scope is \
+                     Anthropic); skipping"
+                );
+            }
+        }
+    }
+    out
+}
+
+/// Convenience for a single-provider quick build (tests, scripts).
+pub fn anthropic(token: String) -> Arc<dyn Provider> {
+    Arc::new(AnthropicProvider::new(token, None, None))
+}

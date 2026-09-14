@@ -1,0 +1,23 @@
+//! # llmedometer-core
+//!
+//! The provider-agnostic heart of llmedometer: a small, pure meter model plus
+//! the `Provider` trait every provider implements. No display logic, no
+//! provider-specific HTTP — just the types that let any provider feed any
+//! display module.
+//!
+//! See `meter.rs` for the data model, `provider.rs` for the trait, and
+//! `store.rs` for the shared snapshot a polling loop hands to displays.
+
+pub mod config;
+pub mod meter;
+pub mod provider;
+pub mod store;
+
+pub use config::{
+    AnthropicCfg, Config, DeepSeekCfg, GeneralCfg, OpenAiCfg, ProviderCfg,
+};
+pub use meter::{
+    BalanceReading, Capabilities, MeterReading, Status, Unit, WindowReading,
+};
+pub use provider::{FetchContext, Provider, ProviderError};
+pub use store::MeterStore;

@@ -1,0 +1,18 @@
+[package]
+name = "llmedometer-tray"
+description = "System-tray gauge display module for llmedometer (one gauge per provider)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+llmedometer-core = { workspace = true }
+chrono = { workspace = true }
+
+# The `tray` crate is wired in when the `tray` feature is enabled. Kept optional
+# so the MVP builds and runs headless (console only) without the GUI toolchain.
+tray = { version = "0.1", optional = true }
+
+[features]
+default = []
+tray = ["dep:tray"]
