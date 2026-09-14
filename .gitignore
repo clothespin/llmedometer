@@ -1,0 +1,19 @@
+# Rust / Cargo
+/target
+Cargo.lock
+*.rs.bk
+
+# Editor / OS
+.idea/
+.vscode/
+.DS_Store
+*.swp
+
+# Local secrets / config overrides (never commit real keys)
+config.local.toml
+*.local.toml
+.env
+.secrets/
+
+# Generated display assets
+/assets/generated/
