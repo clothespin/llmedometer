@@ -1,0 +1,5 @@
+The Anthropic brand mark (single-path "A", 24x24 viewBox) is rendered from
+thesvg (https://github.com/glincker/thesvg), MIT license.
+Upstream file: public/icons/anthropic/default.svg
+MIT Copyright (c) 2026 thesvg contributors
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction.

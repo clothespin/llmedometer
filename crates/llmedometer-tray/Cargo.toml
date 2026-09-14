@@ -8,11 +8,18 @@ license.workspace = true
 [dependencies]
 llmedometer-core = { workspace = true }
 chrono = { workspace = true }
+anyhow = { workspace = true }
 
 # The `tray` crate is wired in when the `tray` feature is enabled. Kept optional
 # so the MVP builds and runs headless (console only) without the GUI toolchain.
 tray = { version = "0.1", optional = true }
+# Decodes the bundled brand-mark PNG into RGBA for compositing onto the gauge.
+image = { version = "0.25", optional = true, default-features = false, features = ["png"] }
 
 [features]
 default = []
-tray = ["dep:tray"]
+tray = ["dep:tray", "dep:image"]
+
+[[bin]]
+name = "llmedometer-render-icon"
+required-features = ["tray"]

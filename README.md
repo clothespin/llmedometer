@@ -4,7 +4,7 @@
 
 llmedometer is a Rust library plus thin CLI/TUI and system-tray front-ends that answers one question about every provider you configure: *where am I against my limit right now?* It fetches live usage data from each provider's backend, normalizes it into a common "meter" model, and renders it through pluggable display modules.
 
-> **Status: design/speculative.** This document describes the intended architecture and behavior before any of it is implemented. The provider data surfaces it references were researched as of September 2026 and are marked with `~` where the provider's exposure is undocumented, reverse-engineered, or likely to change. Treat every endpoint and header below as a *design input to verify*, not a promise.
+> **Status: MVP implemented.** The Anthropic console meter (one-shot + 30s watch) is built, tested, and verified against the live endpoint; the tray gauge math is built and unit-tested (see the platform note in the tray section). OpenAI and DeepSeek are stubbed. Provider data surfaces were researched as of September 2026 and are marked with `~` where the provider's exposure is undocumented, reverse-engineered, or likely to change. Treat every endpoint and header below as a *design input to verify*, not a promise.
 
 ---
 
@@ -234,14 +234,16 @@ DeepSeek (API)
 
 ### 2. Tray gauge (`llmedometer-tray`)
 
-A system-tray module using the [`tray`](https://docs.rs/tray) crate (cross-platform `TrayIcon`, `Send+Sync`, async-friendly; native X11 / `NSStatusItem` / `Shell_NotifyIcon`). **One gauge per configured provider**, each a small on-screen indicator of consumed capacity.
+A system-tray module using the [`tray`](https://docs.rs/tray) crate (cross-platform `TrayIcon`, `Send+Sync`, async-friendly; native X11 / `NSStatusItem` / `Shell_NotifyIcon`). **One tray icon**, showing the primary provider's gauge; the tooltip summarizes all providers.
 
-- **Rendering strategy:** the tray icon itself is a small generated glyph (a partial ring/donut or filled bar) that encodes the fraction used. For providers with **no** fraction (DeepSeek balance), the icon shows a "balance" state instead of a fake percentage. A **tooltip** carries the precise numbers + reset time, and the **context menu** lists every provider's detail + a "refresh" item.
-- **Fraction → icon:** a tiny in-crate rasterizer draws an N×N RGBA icon (e.g. 32×32) with an arc filled to `used_fraction`, colored by status. No external asset files; generated at runtime so it stays crisp at any DPI.
-- **Platform notes:** on macOS the tray must be created on the main thread (the `tray` crate exposes a `MainThreadMarker`); on Linux we rely on the native X11 tray. Both are handled in the `llmedomed` binary, not in the library.
-- **Refresh:** a shared polling loop (see below) drives icon + tooltip updates on a configurable interval.
+- **Icon design:** a status-colored donut ring (fill = the binding window's `used_fraction`) drawn around the **Anthropic brand mark**, so it's recognizable at a glance *and* shows consumption. The ring is dynamic (recomputed each refresh); the mark is a bundled PNG rendered from the MIT-licensed [thesvg](https://github.com/glincker/thesvg) collection (see `assets/LICENCE-thesvg.txt`).
+- **Rendering:** `render_gauge` draws the arc (pure, unit-tested); `load_mark` decodes the PNG; `composite_mark` alpha-blends the mark onto the ring. For providers with **no** fraction (a balance-only provider), the ring renders faint and the tooltip carries the balance — no fake percentage.
+- **Wiring:** `TrayRuntime` (feature-gated on `tray`) owns the `tray::TrayIcon` and pushes `set_icon`/`set_tooltip` each refresh. The `llmedomed` binary exposes `--tray` (or config `tray = true`), which implies continuous watch so the gauge keeps updating.
+- **Refresh:** the same polling loop + per-provider rate-limit backoff as the console drives icon + tooltip updates on the configured interval.
 
-> Why `tray` and not `tray-icon` (tauri): `tray` is the lighter, more recent cross-platform crate with explicit `Send+Sync` semantics and egui/iced support, which fits a small Rust utility better than pulling in Tauri's broader dependency tree. **This is a decision to revisit during implementation** — if `tray` proves immature on a target platform, we fall back to `tray-icon` behind a feature flag.
+> **Verified icon:** `cargo run -p llmedometer-tray --features tray --bin llmedometer-render-icon` dumps the composite to `/tmp/tray_icon.png`.
+
+> **⚠ Platform reality (measured on this host):** the `tray` crate's Linux backend is **legacy XEmbed / X11** (`x11rb`, `_NET_SYSTEM_TRAY` / `MANAGER`). On a **Wayland** session whose tray is a **StatusNotifierItem** host (e.g. waybar, which runs an SNI watcher on D-Bus), the icon **will not appear** — verified: the process runs and "attaches" to the X socket without error, but never enters the watcher's `RegisteredStatusNotifierItems` (only libappindicator-based clients, e.g. Steam, do). So on this box the tray feature *builds and runs* but is invisible. To get a real tray icon on Wayland you need a StatusNotifierItem backend (e.g. `tray-icon` with its `gtk`/libappindicator feature) — noted as the next step if the tray is a priority here. On X11 desktops the current `tray` backend works as-is.
 
 ---
 

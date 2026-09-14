@@ -13,6 +13,11 @@ use llmedometer_core::provider::FetchContext;
 use llmedometer_core::store::MeterStore;
 use llmedometer_providers::registry;
 
+// The tray display is feature-gated: `mod tray` is only present when built with
+// `--features tray`, so the default build has zero GUI dependency.
+#[cfg(feature = "tray")]
+mod tray;
+
 #[derive(Parser, Debug)]
 #[command(
     name = "llmedomed",
@@ -32,6 +37,11 @@ struct Cli {
     /// Watch mode: refresh in place every `refresh_secs`.
     #[arg(short, long)]
     watch: bool,
+
+    /// Show the system-tray gauge instead of the console (requires the `tray`
+    /// build feature; implies continuous watch so the gauge keeps updating).
+    #[arg(long, conflicts_with = "json")]
+    tray: bool,
 
     /// Disable ANSI color (auto-disabled when stdout is not a TTY).
     #[arg(long)]
@@ -77,6 +87,23 @@ fn main() -> Result<()> {
         }
         println!("{}", serde_json::to_string_pretty(&readings)?);
         return Ok(());
+    }
+
+    // Tray display: requires the `tray` build feature. Implies continuous watch
+    // so the gauge keeps updating. Falls back to console if the feature is off.
+    let want_tray = cli.tray || cfg.general.tray;
+    if want_tray {
+        #[cfg(feature = "tray")]
+        {
+            return tray::run(&providers, &ctx, cfg.general.refresh_secs.max(1));
+        }
+        #[cfg(not(feature = "tray"))]
+        {
+            eprintln!(
+                "llmedomed: --tray was requested but this build has no tray support. \
+                 Rebuild with `cargo build --features tray`."
+            );
+        }
     }
 
     let opts = llmedometer_console::RenderOpts {
