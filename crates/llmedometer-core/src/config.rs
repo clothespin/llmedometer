@@ -52,13 +52,15 @@ impl Default for AnthropicCfg {
     }
 }
 
-/// OpenAI (ChatGPT subscription / API) configuration. MVP: not wired up.
+/// OpenAI (ChatGPT subscription / API) configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OpenAiCfg {
     pub access_token: Option<String>,
     pub account_id: Option<String>,
     pub api_key: Option<String>,
+    /// Base URL override (default `https://chatgpt.com`).
+    pub base_url: Option<String>,
 }
 impl Default for OpenAiCfg {
     fn default() -> Self {
@@ -66,21 +68,41 @@ impl Default for OpenAiCfg {
             access_token: None,
             account_id: None,
             api_key: None,
+            base_url: None,
         }
     }
 }
 
-/// DeepSeek (prepaid balance) configuration. MVP: not wired up.
+/// DeepSeek (prepaid balance) configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DeepSeekCfg {
     pub api_key: Option<String>,
     /// Optional budget denominator so the gauge shows a fraction.
     pub budget_usd: Option<f64>,
+    /// Base URL override (default `https://api.deepseek.com`).
+    pub base_url: Option<String>,
 }
 impl Default for DeepSeekCfg {
     fn default() -> Self {
-        Self { api_key: None, budget_usd: None }
+        Self { api_key: None, budget_usd: None, base_url: None }
+    }
+}
+
+/// OpenRouter (credit balance + optional per-key limit) configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OpenRouterCfg {
+    pub api_key: Option<String>,
+    /// Base URL override (default `https://openrouter.ai`).
+    pub base_url: Option<String>,
+    /// Optional budget denominator (USD) for the gauge when the key has no
+    /// credit limit set.
+    pub budget_usd: Option<f64>,
+}
+impl Default for OpenRouterCfg {
+    fn default() -> Self {
+        Self { api_key: None, base_url: None, budget_usd: None }
     }
 }
 
@@ -91,6 +113,7 @@ pub enum ProviderCfg {
     Anthropic(AnthropicCfg),
     OpenAi(OpenAiCfg),
     DeepSeek(DeepSeekCfg),
+    OpenRouter(OpenRouterCfg),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

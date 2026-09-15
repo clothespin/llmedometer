@@ -92,6 +92,28 @@ impl WindowReading {
             is_binding,
         }
     }
+
+    /// Build a window from absolute `used`/`limit` amounts (e.g. OpenRouter
+    /// credit limits, ChatGPT key limits). `used_fraction` is `used / limit`
+    /// (may exceed 1.0 when over the limit); `raw` keeps the absolute `used`
+    /// amount for transparency.
+    pub fn from_limit(
+        label: impl Into<String>,
+        used: f64,
+        limit: f64,
+        reset_at: Option<DateTime<Utc>>,
+        is_binding: bool,
+    ) -> Self {
+        let fraction = if limit > 0.0 { used / limit } else { 0.0 };
+        Self {
+            label: label.into(),
+            used_fraction: fraction,
+            reset_at,
+            unit: Unit::Balance,
+            raw: Some(used),
+            is_binding,
+        }
+    }
 }
 
 /// A monetary / credit balance that *is* the limit (no window, no reset).

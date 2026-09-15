@@ -4,7 +4,7 @@
 
 llmedometer is a Rust library plus thin CLI/TUI and system-tray front-ends that answers one question about every provider you configure: *where am I against my limit right now?* It fetches live usage data from each provider's backend, normalizes it into a common "meter" model, and renders it through pluggable display modules.
 
-> **Status: MVP implemented.** The Anthropic console meter (one-shot + 30s watch) is built, tested, and verified against the live endpoint; the tray gauge math is built and unit-tested (see the platform note in the tray section). OpenAI and DeepSeek are stubbed. Provider data surfaces were researched as of September 2026 and are marked with `~` where the provider's exposure is undocumented, reverse-engineered, or likely to change. Treat every endpoint and header below as a *design input to verify*, not a promise.
+> **Status: MVP implemented.** The Anthropic console meter (one-shot + 30s watch) is built, tested, and verified against the live endpoint; the tray gauge math is built and unit-tested (see the platform note in the tray section). OpenAI (ChatGPT WHAM), DeepSeek (balance), and OpenRouter (credit limit / balance) providers are implemented and unit-tested. Provider data surfaces were researched as of September 2026 and are marked with `~` where the provider's exposure is undocumented, reverse-engineered, or likely to change. Treat every endpoint and header below as a *design input to verify*, not a promise.
 
 ---
 

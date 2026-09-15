@@ -40,7 +40,7 @@ fn render_one(out: &mut String, r: &MeterReading, o: RenderOpts) {
         if let Some(b) = &r.balance {
             let budget = b
                 .budget
-                .map(|bud| format!("  of {bud} budget"))
+                .map(|bud| format!("  of ${bud:.2} budget"))
                 .unwrap_or_default();
             push(
                 out,

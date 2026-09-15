@@ -5,4 +5,7 @@
 //! a list of live providers.
 
 pub mod anthropic;
+pub mod deepseek;
+pub mod openai;
+pub mod openrouter;
 pub mod registry;

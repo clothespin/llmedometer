@@ -10,6 +10,9 @@ use llmedometer_core::config::{Config, ProviderCfg};
 use llmedometer_core::provider::Provider;
 
 use crate::anthropic::AnthropicProvider;
+use crate::deepseek::DeepSeekProvider;
+use crate::openai::OpenAiProvider;
+use crate::openrouter::OpenRouterProvider;
 
 /// A named provider, ready to `fetch`.
 pub struct NamedProvider {
@@ -30,36 +33,73 @@ pub fn from_config(cfg: &Config) -> Vec<NamedProvider> {
     let mut out = Vec::new();
     for p in &cfg.providers {
         match p {
-            ProviderCfg::Anthropic(acfg) => {
-                match AnthropicProvider::resolve_token(acfg) {
-                    Ok(token) => {
-                        let prov = AnthropicProvider::new(
-                            token,
-                            acfg.base_url.clone(),
-                            Some("Anthropic (Claude Max)".to_string()),
-                        );
-                        out.push(NamedProvider {
-                            id: prov.id().to_string(),
-                            provider: Box::new(prov),
-                        });
-                    }
-                    Err(e) => {
-                        eprintln!("llmedometer: skipping Anthropic — {e}");
-                    }
+            ProviderCfg::Anthropic(acfg) => match AnthropicProvider::resolve_token(acfg) {
+                Ok(token) => {
+                    let prov = AnthropicProvider::new(
+                        token,
+                        acfg.base_url.clone(),
+                        Some("Anthropic (Claude Max)".to_string()),
+                    );
+                    out.push(NamedProvider {
+                        id: prov.id().to_string(),
+                        provider: Box::new(prov),
+                    });
                 }
-            }
-            ProviderCfg::OpenAi(_) => {
-                eprintln!(
-                    "llmedometer: OpenAI provider is not implemented yet (MVP scope is \
-                     Anthropic); skipping"
-                );
-            }
-            ProviderCfg::DeepSeek(_) => {
-                eprintln!(
-                    "llmedometer: DeepSeek provider is not implemented yet (MVP scope is \
-                     Anthropic); skipping"
-                );
-            }
+                Err(e) => {
+                    eprintln!("llmedometer: skipping Anthropic — {e}");
+                }
+            },
+            ProviderCfg::OpenAi(ocfg) => match OpenAiProvider::resolve_creds(ocfg) {
+                Ok((token, account)) => {
+                    let prov = OpenAiProvider::new(
+                        token,
+                        account,
+                        ocfg.base_url.clone(),
+                        Some("ChatGPT (OpenAI)".to_string()),
+                    );
+                    out.push(NamedProvider {
+                        id: prov.id().to_string(),
+                        provider: Box::new(prov),
+                    });
+                }
+                Err(e) => {
+                    eprintln!("llmedometer: skipping OpenAI/ChatGPT — {e}");
+                }
+            },
+            ProviderCfg::DeepSeek(dcfg) => match DeepSeekProvider::resolve_key(dcfg) {
+                Ok(key) => {
+                    let prov = DeepSeekProvider::new(
+                        key,
+                        dcfg.base_url.clone(),
+                        dcfg.budget_usd,
+                        Some("DeepSeek".to_string()),
+                    );
+                    out.push(NamedProvider {
+                        id: prov.id().to_string(),
+                        provider: Box::new(prov),
+                    });
+                }
+                Err(e) => {
+                    eprintln!("llmedometer: skipping DeepSeek — {e}");
+                }
+            },
+            ProviderCfg::OpenRouter(ocfg) => match OpenRouterProvider::resolve_key(ocfg) {
+                Ok(key) => {
+                    let prov = OpenRouterProvider::new(
+                        key,
+                        ocfg.base_url.clone(),
+                        ocfg.budget_usd,
+                        Some("OpenRouter".to_string()),
+                    );
+                    out.push(NamedProvider {
+                        id: prov.id().to_string(),
+                        provider: Box::new(prov),
+                    });
+                }
+                Err(e) => {
+                    eprintln!("llmedometer: skipping OpenRouter — {e}");
+                }
+            },
         }
     }
     out
