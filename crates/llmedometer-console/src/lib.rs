@@ -119,7 +119,7 @@ fn render_window(out: &mut String, r: &MeterReading, w: &llmedometer_core::meter
 /// A fixed-width ASCII progress bar, 24 cells.
 fn bar(pct: f64) -> String {
     let width = 24usize;
-    let filled = (pct.clamp(0.0, 1.0) * width as f64).round() as usize;
+    let filled = (pct.clamp(0.0, 100.0) / 100.0 * width as f64).round() as usize;
     let over = pct >= 100.0;
     let mut s = String::new();
     for i in 0..width {

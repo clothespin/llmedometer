@@ -215,6 +215,7 @@ Both display modules are **pure consumers of `MeterReading`** and know nothing a
 The default, zero-GUI module. Two modes:
 
 **One-shot (script-friendly):**
+
 ```
 $ llmedomed console --once
 Claude (Max)
@@ -339,4 +340,4 @@ The whole design exists so this is a ~100-line file, not a refactor.
 
 ## Notes on sources
 
-The provider data surfaces described above were researched from public docs and community reverse-engineering as of September 2026. Items marked `~` are **not guaranteed stable** and are treated as design inputs to be verified with a live probe before implementation. This README is a *speculative design document*; the API shapes and endpoints will be finalized against real responses in step 1 of the roadmap.
+The provider data surfaces descrbed above were researched from public docs and community reverse-engineering as of September 2026. Items marked `~` are **not guaranteed stable** and are treated as design inputs to be verified with a live probe before implementation. This README is a *speculative design document*; the API shapes and endpoints will be finalized against real responses in step 1 of the roadmap.
