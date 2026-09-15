@@ -108,13 +108,7 @@ fn main() -> Result<()> {
         };
     }
 
-    let mut providers = registry::from_config(&cfg);
-    if auto_detected {
-        // Auto-detect path: drop any provider whose credential turns out to be
-        // unusable (e.g. an expired token), so we don't render a broken meter
-        // the user didn't explicitly ask for.
-        prune_auth_failed(&mut providers, &ctx);
-    }
+    let providers = registry::from_config(&cfg);
     if providers.is_empty() {
         bail!(
             "no providers enabled (add one to config, set an API key, \
@@ -177,11 +171,12 @@ fn main() -> Result<()> {
     // than retry forever.
     let mut gate = registry::AuthGate::new();
 
-    // First render. One-shot (`--once`) uses the startup-resolved provider list
-    // (already auth-pruned for auto mode); the watch loop below switches to the
+    // First render. One-shot (`--once`) uses the startup-resolved provider list;
+    // auto-detected providers whose credential fails auth are pruned inline
+    // (single fetch, no redundant probe). The watch loop below switches to the
     // live path so credentials re-resolve every cycle.
     store.clear();
-    fetch_into(&providers, &ctx, &store, &mut backoff);
+    fetch_into(&providers, &ctx, &store, &mut backoff, auto_detected);
     write_state(&store, &state_path);
     print_view(&store, opts, cli.mini, false);
 
@@ -274,6 +269,7 @@ fn fetch_into(
     ctx: &FetchContext,
     store: &MeterStore,
     backoff: &mut std::collections::HashMap<String, u32>,
+    prune_auth: bool,
 ) {
     for np in providers {
         match np.provider.fetch(ctx) {
@@ -282,6 +278,14 @@ fn fetch_into(
                 store.insert(np.id.as_str(), reading);
             }
             Err(e) => {
+                // Auto-detected provider whose credential failed auth: it's
+                // "not in use", so prune it (no degraded reading) rather than
+                // retry forever. Explicitly-configured providers are always kept
+                // visible as a degraded meter.
+                if prune_auth && matches!(e, ProviderError::Auth(_)) {
+                    eprintln!("llmedomed: skipping {} — {e}", np.provider.name());
+                    continue;
+                }
                 if matches!(e, ProviderError::RateLimited(_)) {
                     let n = backoff.get(np.id.as_str()).copied().unwrap_or(0);
                     backoff.insert(np.id.clone(), (n + 1).min(6));
@@ -418,30 +422,4 @@ fn load_config(
     Ok((cfg, false))
 }
 
-/// Probe each provider's first fetch and remove any that fail with an
-/// authentication error. Used only on the auto-detect path so we don't show a
-/// broken meter for a credential the user didn't explicitly configure.
-fn prune_auth_failed(
-    providers: &mut Vec<llmedometer_providers::registry::NamedProvider>,
-    ctx: &FetchContext,
-) {
-    let mut keep = Vec::with_capacity(providers.len());
-    for np in providers.drain(..) {
-        match np.provider.fetch(ctx) {
-            Ok(_) => keep.push(np),
-            Err(e) => {
-                if matches!(e, ProviderError::Auth(_)) {
-                    eprintln!(
-                        "llmedomed: skipping {} — {e}",
-                        np.provider.name()
-                    );
-                } else {
-                    // Non-auth failure (network, parse, rate-limit): keep the
-                    // provider so the user sees it in the snapshot with a note.
-                    keep.push(np);
-                }
-            }
-        }
-    }
-    *providers = keep;
-}
+
