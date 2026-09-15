@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use llmedometer_core::config::{Config, ProviderCfg};
-use llmedometer_core::provider::FetchContext;
+use llmedometer_core::provider::{FetchContext, ProviderError};
 use llmedometer_core::store::MeterStore;
 use llmedometer_providers::registry;
 
@@ -59,20 +59,30 @@ struct Cli {
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    let mut cfg = load_config(cli.config.as_deref(), cli.interval)?;
+    let (mut cfg, auto_detected) = load_config(cli.config.as_deref(), cli.interval)?;
     if !cli.no_color && std::env::var("NO_COLOR").is_ok() {
         cfg.general.no_color = true;
-    }
-
-    let providers = registry::from_config(&cfg);
-    if providers.is_empty() {
-        bail!("no providers enabled (add one to config or log in to Claude Code)");
     }
 
     let ctx = FetchContext::new(
         "llmedomed/0.1 (+https://github.com/llmedomed)".to_string(),
     )
     .unwrap();
+
+    let mut providers = registry::from_config(&cfg);
+    if auto_detected {
+        // Auto-detect path: drop any provider whose credential turns out to be
+        // unusable (e.g. an expired token), so we don't render a broken meter
+        // the user didn't explicitly ask for.
+        prune_auth_failed(&mut providers, &ctx);
+    }
+    if providers.is_empty() {
+        bail!(
+            "no providers enabled (add one to config, set an API key, \
+             or log in to Claude Code / Codex)"
+        );
+    }
+
     let store = MeterStore::new();
 
     if cli.json {
@@ -200,7 +210,16 @@ fn print_snapshot(store: &MeterStore, opts: llmedometer_console::RenderOpts) {
 }
 
 /// Load config from a TOML file if given, else sensible defaults.
-fn load_config(path: Option<&std::path::Path>, interval: u64) -> Result<Config> {
+///
+/// Returns `(cfg, auto_detected)` where `auto_detected` is true when the
+/// provider list was populated by credential probing rather than an explicit
+/// `[[providers]]` section. In that case the caller should drop any provider
+/// whose credential fails auth on first fetch (an expired token, a key with
+/// no account, etc.) rather than showing a broken meter.
+fn load_config(
+    path: Option<&std::path::Path>,
+    interval: u64,
+) -> Result<(Config, bool)> {
     let mut cfg = Config {
         general: llmedometer_core::config::GeneralCfg {
             refresh_secs: interval,
@@ -228,7 +247,36 @@ fn load_config(path: Option<&std::path::Path>, interval: u64) -> Result<Config> 
                 llmedometer_core::config::AnthropicCfg::default(),
             )];
         }
+        return Ok((cfg, true));
     }
 
-    Ok(cfg)
+    Ok((cfg, false))
+}
+
+/// Probe each provider's first fetch and remove any that fail with an
+/// authentication error. Used only on the auto-detect path so we don't show a
+/// broken meter for a credential the user didn't explicitly configure.
+fn prune_auth_failed(
+    providers: &mut Vec<llmedometer_providers::registry::NamedProvider>,
+    ctx: &FetchContext,
+) {
+    let mut keep = Vec::with_capacity(providers.len());
+    for np in providers.drain(..) {
+        match np.provider.fetch(ctx) {
+            Ok(_) => keep.push(np),
+            Err(e) => {
+                if matches!(e, ProviderError::Auth(_)) {
+                    eprintln!(
+                        "llmedomed: skipping {} — {e}",
+                        np.provider.name()
+                    );
+                } else {
+                    // Non-auth failure (network, parse, rate-limit): keep the
+                    // provider so the user sees it in the snapshot with a note.
+                    keep.push(np);
+                }
+            }
+        }
+    }
+    *providers = keep;
 }
