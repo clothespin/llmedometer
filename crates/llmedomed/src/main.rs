@@ -53,6 +53,13 @@ struct Cli {
     #[arg(long)]
     json: bool,
 
+    /// One-line display: a single at-a-glance row per provider, updated in
+    /// place with a carriage return. For a terminal you keep open. Reads and
+    /// writes the same state file, so waybar / mako / `--serve` stay in sync.
+    /// Combines with `--watch` to keep updating; alone, prints once and exits.
+    #[arg(long, conflicts_with = "tray", conflicts_with = "json")]
+    mini: bool,
+
     /// Diagnose all known providers: report working, detected-but-failing, and
     /// not-detected, with reasons and fix hints. Then exit.
     #[arg(long, conflicts_with = "watch")]
@@ -170,7 +177,7 @@ fn main() -> Result<()> {
     store.clear();
     fetch_into(&providers, &ctx, &store, &mut backoff);
     write_state(&store, &state_path);
-    print_snapshot(&store, opts);
+    print_view(&store, opts, cli.mini, false);
 
     if cli.once || !cli.watch {
         return Ok(());
@@ -178,10 +185,9 @@ fn main() -> Result<()> {
 
     // Watch loop.
     let interval = Duration::from_secs(cfg.general.refresh_secs.max(1));
-    println!(
-        "\n(watching — refresh every {}s; Ctrl-C to quit)\n",
-        interval.as_secs()
-    );
+    if !cli.mini {
+        println!("\n(watching — refresh every {}s; Ctrl-C to quit)\n", interval.as_secs());
+    }
     loop {
         // Per-provider backoff after a rate-limit (the usage endpoint 429s
         // aggressively and stays 429 for a long time — see the README note).
@@ -200,9 +206,14 @@ fn main() -> Result<()> {
         // Publish the snapshot for the lightweight display modes (waybar,
         // mako, `--serve`, `--jsonl`) — they read this file, no network.
         write_state(&store, &state_path);
-        // Clear the screen for a clean in-place update.
-        print!("\x1b[2J\x1b[H");
-        print_snapshot(&store, opts);
+        if cli.mini {
+            // Update the single line in place (carriage return, no newline).
+            print_view(&store, opts, true, true);
+        } else {
+            // Clear the screen for a clean in-place update.
+            print!("\x1b[2J\x1b[H");
+            print_view(&store, opts, false, true);
+        }
     }
 }
 
@@ -287,10 +298,59 @@ fn degraded_reading(
     }
 }
 
-fn print_snapshot(store: &MeterStore, opts: llmedometer_console::RenderOpts) {
+/// Render the current snapshot in the requested display form.
+///
+/// `mini = false` prints the full multi-line console view. `mini = true`
+/// prints the single at-a-glance line, truncated to the terminal width
+/// (falling back to 80 columns when width can't be determined — e.g. when
+/// stdout is piped). When `in_place` is set, the line is erased first so a
+/// shortening value doesn't leave stale characters behind, and a carriage
+/// return is left so the next update starts at column 0 without scrolling.
+fn print_view(
+    store: &MeterStore,
+    opts: llmedometer_console::RenderOpts,
+    mini: bool,
+    in_place: bool,
+) {
     let readings = store.snapshot();
-    let text = llmedometer_console::render(&readings, opts);
-    println!("{text}");
+    if !mini {
+        let text = llmedometer_console::render(&readings, opts);
+        println!("{text}");
+        return;
+    }
+    let width = term_width();
+    let line = llmedometer_console::render_mini(&readings, opts, Some(width));
+    let mut out = String::new();
+    if in_place {
+        // Erase whatever the previous (possibly longer) line left behind.
+        out.push_str("\r\x1b[2K");
+    }
+    out.push_str(&line);
+    if in_place {
+        // Leave the cursor at column 0 so the next update erases cleanly and
+        // the terminal never scrolls an extra line.
+        out.push('\r');
+    } else {
+        out.push('\n');
+    }
+    print!("{out}");
+    use std::io::Write as _;
+    std::io::stdout().flush().ok();
+}
+
+/// Visible terminal width in columns for truncation, or a sensible fallback.
+///
+/// Sources, in order: the `COLUMNS` environment variable (set by virtually
+/// every terminal and by `stty`-aware tools), then a fixed 80-column default.
+/// Deliberately dependency-free and non-unsafe: a slightly-off width is
+/// harmless here, because the mini renderer simply keeps or drops providers
+/// to fit the budget.
+fn term_width() -> usize {
+    std::env::var("COLUMNS")
+        .ok()
+        .and_then(|w| w.parse().ok())
+        .filter(|w| *w >= 4)
+        .unwrap_or(80)
 }
 
 /// Persist the current store to the shared state file. Non-fatal: a failed

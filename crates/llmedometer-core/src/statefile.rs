@@ -55,12 +55,16 @@ pub enum Headline {
         reset_at: Option<String>,
         is_binding: bool,
     },
-    /// A monetary / credit balance.
+    /// A monetary / credit balance. `status` is carried here (unlike the
+    /// `Percent` variant, whose `value` already encodes severity) so a
+    /// single-number consumer can color a wallet readout — a `$0.00` is
+    /// "out", a `$70.00` is "fine" — without back-referencing the provider.
     Balance {
         value: f64,
         symbol: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         budget: Option<f64>,
+        status: &'static str,
     },
 }
 
@@ -179,6 +183,7 @@ fn headline_of(r: &MeterReading) -> Option<Headline> {
             value: b.total,
             symbol: b.symbol.clone(),
             budget: b.budget,
+            status: status_str(r.status),
         });
     }
     None
@@ -229,7 +234,7 @@ pub fn write_atomic(readings: &[MeterReading], path: &std::path::Path) -> anyhow
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::meter::{Capabilities, MeterReading, Status};
+    use crate::meter::{BalanceReading, Capabilities, MeterReading, Status};
 
     fn reading(id: &str, status: Status) -> MeterReading {
         MeterReading {
@@ -275,6 +280,28 @@ mod tests {
         assert_eq!(s.degraded, 1);
         // Unknown outranks active for the top-level headline.
         assert_eq!(s.headline.as_deref(), Some("open_ai"));
+    }
+
+    #[test]
+    fn balance_headline_carries_status() {
+        let mut r = reading("deepseek", Status::RateLimited);
+        r.windows.clear();
+        r.balance = Some(BalanceReading {
+            total: 0.0,
+            granted: None,
+            topped_up: None,
+            symbol: "USD".into(),
+            budget: None,
+        });
+        let s = build(&[r]);
+        match s.providers[0].headline.as_ref().unwrap() {
+            Headline::Balance { value, symbol, status, .. } => {
+                assert!((value - 0.0).abs() < 1e-9);
+                assert_eq!(symbol, "USD");
+                assert_eq!(status, &"rate_limited");
+            }
+            _ => panic!("expected a balance headline"),
+        }
     }
 
     #[test]
