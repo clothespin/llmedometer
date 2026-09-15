@@ -61,6 +61,13 @@ struct Cli {
     /// Refresh interval in seconds (watch mode).
     #[arg(short = 'i', long, default_value_t = 30)]
     interval: u64,
+
+    /// Path to the shared state file written after every fetch cycle (default
+    /// `~/.cache/llmedomed/latest.json`, overridable via `LLMEDOMED_STATE_FILE`).
+    /// waybar / mako / `--serve` / `--jsonl` all read this, so they make no
+    /// API calls of their own.
+    #[arg(long)]
+    state_file: Option<std::path::PathBuf>,
 }
 
 fn main() -> Result<()> {
@@ -110,6 +117,15 @@ fn main() -> Result<()> {
 
     let store = MeterStore::new();
 
+    // Resolve the state-file path once (CLI flag > env var > XDG default).
+    // Written after every fetch cycle so the lightweight display modes (waybar,
+    // mako, `--serve`, `--jsonl`) read one canonical file and never hit the
+    // network themselves.
+    let state_path = cli
+        .state_file
+        .clone()
+        .unwrap_or_else(llmedometer_core::statefile::default_path);
+
     if cli.json {
         let mut readings = Vec::new();
         for np in &providers {
@@ -153,6 +169,7 @@ fn main() -> Result<()> {
     // live path so credentials re-resolve every cycle.
     store.clear();
     fetch_into(&providers, &ctx, &store, &mut backoff);
+    write_state(&store, &state_path);
     print_snapshot(&store, opts);
 
     if cli.once || !cli.watch {
@@ -180,6 +197,9 @@ fn main() -> Result<()> {
         // Live cycle: re-resolve credentials + fetch, so token refreshes and
         // logins/logouts are picked up every interval.
         live_cycle(&cfg, auto_detected, &ctx, &store, &mut backoff);
+        // Publish the snapshot for the lightweight display modes (waybar,
+        // mako, `--serve`, `--jsonl`) — they read this file, no network.
+        write_state(&store, &state_path);
         // Clear the screen for a clean in-place update.
         print!("\x1b[2J\x1b[H");
         print_snapshot(&store, opts);
@@ -271,6 +291,16 @@ fn print_snapshot(store: &MeterStore, opts: llmedometer_console::RenderOpts) {
     let readings = store.snapshot();
     let text = llmedometer_console::render(&readings, opts);
     println!("{text}");
+}
+
+/// Persist the current store to the shared state file. Non-fatal: a failed
+/// write (permissions, full disk) should never crash the meter, so it degrades
+/// to a stderr warning. Readers (waybar/mako/serve/jsonl) will just see the
+/// last-good file.
+fn write_state(store: &MeterStore, path: &std::path::Path) {
+    if let Err(e) = llmedometer_core::statefile::write_atomic(&store.snapshot(), path) {
+        eprintln!("llmedomed: state file write failed: {e}");
+    }
 }
 
 /// Load config from a TOML file if given, else sensible defaults.

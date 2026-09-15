@@ -1,0 +1,292 @@
+//! The shared state file — the canonical, on-disk snapshot every lightweight
+//! display mode reads from (waybar, mako alerts, `--serve` dashboard, `--jsonl`
+//! tail). The watch loop writes it once per fetch cycle; readers are pure
+//! consumers and make zero API calls of their own, so a bar that refreshes
+//! every few seconds never hammers a provider.
+//!
+//! Written atomically (temp file in the same dir + rename) so a reader that
+//! happens to open it mid-write always sees either the old file or the new
+//! one, never a truncated byte sequence.
+//!
+//! Default path: `$XDG_CACHE_HOME/llmedomed/latest.json` (i.e.
+//! `~/.cache/llmedomed/latest.json`). Override with the `LLMEDOMED_STATE_FILE`
+//! environment variable or the `--state-file` CLI flag.
+
+use std::path::PathBuf;
+
+use serde::Serialize;
+
+use crate::meter::{BalanceReading, MeterReading, Status, WindowReading};
+
+/// One provider in the on-disk snapshot.
+#[derive(Debug, Clone, Serialize)]
+pub struct StateProvider {
+    /// Stable provider id (`anthropic`, `open_ai`, ...).
+    pub id: String,
+    /// Human name (`Anthropic (Claude Max)`).
+    pub name: String,
+    /// `active` | `warning` | `rate_limited` | `unknown`.
+    pub status: &'static str,
+    /// The single number this provider leads with, if any.
+    pub headline: Option<Headline>,
+    /// Full windows, for richer renderers (the `--serve` dashboard).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<WindowState>,
+    /// Balance, when the provider reports one (DeepSeek).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub balance: Option<BalanceReading>,
+    /// Free-form provider notes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    /// When this reading was fetched (RFC3339).
+    pub fetched_at: String,
+}
+
+/// The one number to lead with for a provider: a used-fraction window
+/// (Anthropic's binding window, or the largest), or a balance (DeepSeek).
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Headline {
+    /// A used-fraction window. `value` is 0.0..=1.0 (may exceed 1.0 if over).
+    Percent {
+        value: f64,
+        label: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reset_at: Option<String>,
+        is_binding: bool,
+    },
+    /// A monetary / credit balance.
+    Balance {
+        value: f64,
+        symbol: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        budget: Option<f64>,
+    },
+}
+
+/// A single window in the on-disk snapshot.
+#[derive(Debug, Clone, Serialize)]
+pub struct WindowState {
+    pub label: String,
+    pub value: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reset_at: Option<String>,
+    pub is_binding: bool,
+}
+
+/// The whole on-disk snapshot.
+#[derive(Debug, Clone, Serialize)]
+pub struct StateFile {
+    /// When this snapshot was written (RFC3339).
+    pub generated_at: String,
+    /// All providers currently enabled, sorted by id.
+    pub providers: Vec<StateProvider>,
+    /// The provider a glance should land on: the worst status first, then the
+    /// highest headline. `None` when there are no providers.
+    pub headline: Option<String>,
+    /// Count of providers whose latest reading is `unknown` (fetch failed).
+    pub degraded: usize,
+}
+
+/// Map a `Status` onto the string form stored in the state file.
+pub fn status_str(s: Status) -> &'static str {
+    match s {
+        Status::Active => "active",
+        Status::Warning => "warning",
+        Status::RateLimited => "rate_limited",
+        Status::Unknown => "unknown",
+    }
+}
+
+/// Build a `StateFile` from the latest readings. Pure — no I/O.
+pub fn build(readings: &[MeterReading]) -> StateFile {
+    let mut providers: Vec<StateProvider> = readings
+        .iter()
+        .map(|r| StateProvider {
+            id: r.provider.clone(),
+            name: r.display_name.clone(),
+            status: status_str(r.status),
+            headline: headline_of(r),
+            windows: r
+                .windows
+                .iter()
+                .map(|w| WindowState {
+                    label: w.label.clone(),
+                    value: w.used_fraction,
+                    reset_at: w.reset_at.map(|d| d.to_rfc3339()),
+                    is_binding: w.is_binding,
+                })
+                .collect(),
+            balance: r.balance.clone(),
+            notes: r.notes.clone(),
+            fetched_at: r.fetched_at.to_rfc3339(),
+        })
+        .collect();
+    providers.sort_by(|a, b| a.id.cmp(&b.id));
+
+    let degraded = providers
+        .iter()
+        .filter(|p| p.status == "unknown")
+        .count();
+
+    // Top-level headline: the worst status first (unknown > rate_limited >
+    // warning > active), tie-broken by highest headline value.
+    let rank = |s: &str| match s {
+        "unknown" => 0,
+        "rate_limited" => 1,
+        "warning" => 2,
+        _ => 3,
+    };
+    let headline = providers
+        .iter()
+        .max_by(|a, b| {
+            let (ra, rb) = (rank(a.status), rank(b.status));
+            rb.cmp(&ra)
+                .then_with(|| {
+                    a.headline_value().total_cmp(&b.headline_value())
+                })
+        })
+        .map(|p| p.id.clone());
+
+    StateFile {
+        generated_at: chrono::Utc::now().to_rfc3339(),
+        providers,
+        headline,
+        degraded,
+    }
+}
+
+impl StateProvider {
+    /// The numeric value of the provider's headline, for ranking. 0.0 when
+    /// there is no headline.
+    fn headline_value(&self) -> f64 {
+        match &self.headline {
+            Some(Headline::Percent { value, .. }) => *value,
+            Some(Headline::Balance { value, .. }) => *value,
+            None => 0.0,
+        }
+    }
+}
+
+/// The one number to lead with: prefer the provider-flagged binding window,
+/// else the largest window, else a balance.
+fn headline_of(r: &MeterReading) -> Option<Headline> {
+    if let Some(w) = r.headline_window() {
+        return Some(window_headline(w));
+    }
+    if let Some(b) = &r.balance {
+        return Some(Headline::Balance {
+            value: b.total,
+            symbol: b.symbol.clone(),
+            budget: b.budget,
+        });
+    }
+    None
+}
+
+fn window_headline(w: &WindowReading) -> Headline {
+    Headline::Percent {
+        value: w.used_fraction,
+        label: w.label.clone(),
+        reset_at: w.reset_at.map(|d| d.to_rfc3339()),
+        is_binding: w.is_binding,
+    }
+}
+
+/// Resolve the state-file path: `LLMEDOMED_STATE_FILE` if set, else the XDG
+/// cache dir.
+pub fn default_path() -> PathBuf {
+    if let Ok(p) = std::env::var("LLMEDOMED_STATE_FILE") {
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    let cache = dirs::cache_dir().unwrap_or_else(|| PathBuf::from("."));
+    cache.join("llmedomed").join("latest.json")
+}
+
+/// Serialize `readings` to a `StateFile` and write it atomically to `path`
+/// (creating parent dirs). Atomic = write to a temp file in the same
+/// directory, then rename over the target, so readers never see a partial
+/// file.
+pub fn write_atomic(readings: &[MeterReading], path: &std::path::Path) -> anyhow::Result<()> {
+    let state = build(readings);
+    let json = serde_json::to_string_pretty(&state)?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, &json)?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e
+    })?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::meter::{Capabilities, MeterReading, Status};
+
+    fn reading(id: &str, status: Status) -> MeterReading {
+        MeterReading {
+            provider: id.to_string(),
+            display_name: format!("{id} name"),
+            fetched_at: chrono::Utc::now(),
+            windows: vec![WindowReading {
+                label: "5-hour".to_string(),
+                used_fraction: 0.29,
+                reset_at: Some(chrono::Utc::now() + chrono::Duration::hours(2)),
+                unit: crate::meter::Unit::Fraction,
+                raw: Some(29.0),
+                is_binding: true,
+            }],
+            balance: None,
+            status,
+            notes: vec![],
+            capabilities: Capabilities::default(),
+        }
+    }
+
+    #[test]
+    fn build_picks_binding_window_as_headline() {
+        let s = build(&[reading("anthropic", Status::Active)]);
+        assert_eq!(s.providers.len(), 1);
+        match s.providers[0].headline.as_ref().unwrap() {
+            Headline::Percent { value, is_binding, .. } => {
+                assert!((value - 0.29).abs() < 1e-9);
+                assert!(*is_binding);
+            }
+            _ => panic!("expected a percent headline"),
+        }
+        assert_eq!(s.headline.as_deref(), Some("anthropic"));
+        assert_eq!(s.degraded, 0);
+    }
+
+    #[test]
+    fn degraded_counts_unknown() {
+        let s = build(&[
+            reading("anthropic", Status::Active),
+            reading("open_ai", Status::Unknown),
+        ]);
+        assert_eq!(s.degraded, 1);
+        // Unknown outranks active for the top-level headline.
+        assert_eq!(s.headline.as_deref(), Some("open_ai"));
+    }
+
+    #[test]
+    fn write_atomic_roundtrips() {
+        let dir = std::env::temp_dir().join(format!("llmedo_statefile_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("latest.json");
+        write_atomic(&[reading("anthropic", Status::Active)], &path).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["providers"].as_array().unwrap().len(), 1);
+        assert!(parsed["generated_at"].as_str().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
