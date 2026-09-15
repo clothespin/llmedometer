@@ -173,39 +173,71 @@ pub fn composite_mark(
     out
 }
 
-/// Scale the brand mark (a square RGBA buffer) to the full icon size,
-/// nearest-neighbour, preserving alpha.
-fn scale_to_full(mark_rgba: &[u8], mark_w: usize) -> [u8; ICON_SIZE * ICON_SIZE * 4] {
-    let mut out = [0u8; ICON_SIZE * ICON_SIZE * 4];
-    if mark_rgba.len() != mark_w * mark_w * 4 || mark_w == 0 {
-        return out;
-    }
-    for y in 0..ICON_SIZE {
-        for x in 0..ICON_SIZE {
-            let sx = (x as f32 / ICON_SIZE as f32 * mark_w as f32)
-                .min(mark_w as f32 - 1.0) as usize;
-            let sy = (y as f32 / ICON_SIZE as f32 * mark_w as f32)
-                .min(mark_w as f32 - 1.0) as usize;
-            let s = (sy * mark_w + sx) * 4;
-            let d = (y * ICON_SIZE + x) * 4;
-            out[d..d + 4].copy_from_slice(&mark_rgba[s..s + 4]);
+/// Draw a vertical fill bar into a full 64×64 buffer. The bar occupies a fixed
+/// column on the right side of the icon and fills from the bottom up by
+/// `fraction`; the unfilled portion shows a faint track so the bar's full
+/// extent reads as a gauge. Colored by `status`.
+///
+/// Pure function → trivially testable.
+pub fn render_bar(fraction: f64, status: Status) -> [u8; ICON_SIZE * ICON_SIZE * 4] {
+    let mut px = [0u8; ICON_SIZE * ICON_SIZE * 4];
+    let (r, g, b) = status_rgb(status);
+    const BAR_W: usize = 8;
+    const MARGIN: usize = 4;
+    let x0 = ICON_SIZE - MARGIN - BAR_W;
+    let x1 = ICON_SIZE - MARGIN;
+    let top = MARGIN;
+    let bottom = ICON_SIZE - MARGIN;
+    let bar_h = bottom - top;
+    let fill = (fraction.clamp(0.0, 1.0) * bar_h as f64).round() as usize;
+    for y in top..bottom {
+        let from_top = y - top;
+        let filled = from_top >= bar_h - fill;
+        for x in x0..x1 {
+            let i = (y * ICON_SIZE + x) * 4;
+            if filled {
+                px[i] = r;
+                px[i + 1] = g;
+                px[i + 2] = b;
+            } else {
+                px[i] = 60;
+                px[i + 1] = 70;
+                px[i + 2] = 90;
+            }
+            px[i + 3] = 255;
         }
     }
-    out
+    px
 }
 
-/// Build the final tray icon for a reading: the Anthropic brand mark at full
-/// icon size as the base, with the gauge ring (status color + fill) drawn on
-/// top so both the mark and the progress ring stay visible.
+/// Build the final tray icon for a reading: the Anthropic brand mark on the
+/// left, with a vertical fill bar on the right (fill = headline window
+/// fraction, colored by status) so the level reads clearly at tray size.
 #[cfg(feature = "tray")]
 pub fn render_icon(r: &MeterReading) -> [u8; ICON_SIZE * ICON_SIZE * 4] {
-    let mut icon = match load_mark(ICON_SIZE) {
-        Some((mark, mark_w)) => scale_to_full(&mark, mark_w),
-        None => [0u8; ICON_SIZE * ICON_SIZE * 4],
-    };
-    let ring = render_gauge(ICON_SIZE, gauge_fraction(r).unwrap_or(0.0), r.status);
-    // Ring pixels are fully opaque → overwrite the mark where the ring lands.
-    for (d, p) in icon.iter_mut().zip(ring.iter()) {
+    // Base: brand mark scaled to ~46 and placed on the left half.
+    const MARK_SIZE: usize = 46;
+    const MARK_OFF: usize = 2;
+    let mut icon = [0u8; ICON_SIZE * ICON_SIZE * 4];
+    if let Some((mark, mark_w)) = load_mark(ICON_SIZE) {
+        for y in 0..MARK_SIZE {
+            for x in 0..MARK_SIZE {
+                let sx = (x as f32 / MARK_SIZE as f32 * mark_w as f32)
+                    .min(mark_w as f32 - 1.0) as usize;
+                let sy = (y as f32 / MARK_SIZE as f32 * mark_w as f32)
+                    .min(mark_w as f32 - 1.0) as usize;
+                let s = (sy * mark_w + sx) * 4;
+                if mark[s + 3] == 0 {
+                    continue;
+                }
+                let d = ((MARK_OFF + y) * ICON_SIZE + (MARK_OFF + x)) * 4;
+                icon[d..d + 4].copy_from_slice(&mark[s..s + 4]);
+            }
+        }
+    }
+    // Overlay the vertical bar on the right (fully opaque where present).
+    let bar = render_bar(gauge_fraction(r).unwrap_or(0.0), r.status);
+    for (d, p) in icon.iter_mut().zip(bar.iter()) {
         if *p > 0 {
             *d = *p;
         }
