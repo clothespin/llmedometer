@@ -29,6 +29,11 @@ pub const ICON_SIZE: usize = 64;
 /// A 64×64 RGBA tray icon.
 pub type RgbaIcon = [u8; ICON_SIZE * ICON_SIZE * 4];
 
+/// Right-hand margin for the vertical fill bar (px).
+pub const BAR_MARGIN: usize = 8;
+/// Width of the vertical fill bar (px).
+pub const BAR_W: usize = 16;
+
 /// Status → gauge color (RGB, 0–255).
 pub fn status_rgb(status: Status) -> (u8, u8, u8) {
     match status {
@@ -182,12 +187,10 @@ pub fn composite_mark(
 pub fn render_bar(fraction: f64, status: Status) -> [u8; ICON_SIZE * ICON_SIZE * 4] {
     let mut px = [0u8; ICON_SIZE * ICON_SIZE * 4];
     let (r, g, b) = status_rgb(status);
-    const BAR_W: usize = 8;
-    const MARGIN: usize = 4;
-    let x0 = ICON_SIZE - MARGIN - BAR_W;
-    let x1 = ICON_SIZE - MARGIN;
-    let top = MARGIN;
-    let bottom = ICON_SIZE - MARGIN;
+    let x0 = ICON_SIZE - BAR_MARGIN - BAR_W;
+    let x1 = ICON_SIZE - BAR_MARGIN;
+    let top = BAR_MARGIN;
+    let bottom = ICON_SIZE - BAR_MARGIN;
     let bar_h = bottom - top;
     let fill = (fraction.clamp(0.0, 1.0) * bar_h as f64).round() as usize;
     for y in top..bottom {
@@ -215,22 +218,26 @@ pub fn render_bar(fraction: f64, status: Status) -> [u8; ICON_SIZE * ICON_SIZE *
 /// fraction, colored by status) so the level reads clearly at tray size.
 #[cfg(feature = "tray")]
 pub fn render_icon(r: &MeterReading) -> [u8; ICON_SIZE * ICON_SIZE * 4] {
-    // Base: brand mark scaled to ~46 and placed on the left half.
-    const MARK_SIZE: usize = 46;
-    const MARK_OFF: usize = 2;
+    // Left: brand mark, vertically centered, filling the region to the left
+    // of the bar. Right: vertical fill bar. No overlap between the two.
+    let bar_x0 = ICON_SIZE - BAR_MARGIN - BAR_W;
+    const GAP: usize = 2;
+    let mark_w = bar_x0 - BAR_MARGIN - GAP; // leave a margin on the left edge, GAP before the bar
+    let mark_x0 = BAR_MARGIN;
+    let mark_y0 = (ICON_SIZE - mark_w) / 2;
     let mut icon = [0u8; ICON_SIZE * ICON_SIZE * 4];
-    if let Some((mark, mark_w)) = load_mark(ICON_SIZE) {
-        for y in 0..MARK_SIZE {
-            for x in 0..MARK_SIZE {
-                let sx = (x as f32 / MARK_SIZE as f32 * mark_w as f32)
-                    .min(mark_w as f32 - 1.0) as usize;
-                let sy = (y as f32 / MARK_SIZE as f32 * mark_w as f32)
-                    .min(mark_w as f32 - 1.0) as usize;
-                let s = (sy * mark_w + sx) * 4;
+    if let Some((mark, src_w)) = load_mark(ICON_SIZE) {
+        for y in 0..mark_w {
+            for x in 0..mark_w {
+                let sx = (x as f32 / mark_w as f32 * src_w as f32)
+                    .min(src_w as f32 - 1.0) as usize;
+                let sy = (y as f32 / mark_w as f32 * src_w as f32)
+                    .min(src_w as f32 - 1.0) as usize;
+                let s = (sy * src_w + sx) * 4;
                 if mark[s + 3] == 0 {
                     continue;
                 }
-                let d = ((MARK_OFF + y) * ICON_SIZE + (MARK_OFF + x)) * 4;
+                let d = ((mark_y0 + y) * ICON_SIZE + (mark_x0 + x)) * 4;
                 icon[d..d + 4].copy_from_slice(&mark[s..s + 4]);
             }
         }
