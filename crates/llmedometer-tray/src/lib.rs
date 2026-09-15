@@ -12,9 +12,11 @@
 //!
 //! * **Pure pixel math** (always compiled, no GUI): `status_rgb`, `render_gauge`,
 //!   `composite_mark`, `render_icon`. Unit-testable headless.
-//! * **`TrayRuntime`** (feature-gated on `tray`): owns the `tray::TrayIcon`
-//!   and pushes `set_icon`/`set_tooltip` each refresh. Fails soft if no tray
-//!   display is available (e.g. a Wayland session without an XEmbed manager).
+//! * **`TrayRuntime`** (feature-gated on `tray`): owns the `tray_icon::TrayIcon`
+//!   and pushes `set_icon`/`set_tooltip` each refresh. Backed by the `ksni`
+//!   (StatusNotifierItem, D-Bus) backend, so it works on both Wayland and
+//!   X11 sessions whose tray hosts SNI items. Fails soft if no tray display
+//!   is available (e.g. no `org.kde.StatusNotifierWatcher` on the bus).
 //!
 //! The brand-mark PNG is rendered from the thesvg project
 //! (https://github.com/glincker/thesvg, MIT) — see `assets/LICENCE-thesvg.txt`.
@@ -208,36 +210,37 @@ mod runtime {
     use super::*;
     use anyhow::{Context, Result};
 
-    /// Owns the `tray::TrayIcon` and pushes updates (icon + tooltip) each
-    /// refresh. Constructing one is the "attach" step — it fails soft when no
-    /// tray display is available.
+    /// Owns the `tray_icon::TrayIcon` and pushes updates (icon + tooltip)
+    /// each refresh. Constructing one is the "attach" step — it fails soft
+    /// when no tray display is available (e.g. no StatusNotifierWatcher).
     pub struct TrayRuntime {
-        icon: tray::TrayIcon,
+        icon: tray_icon::TrayIcon,
     }
 
     impl TrayRuntime {
         /// Create the tray icon from the initial reading. Returns an error if
-        /// the tray can't attach (e.g. no XEmbed manager on a Wayland session).
+        /// the tray can't attach (e.g. no `org.kde.StatusNotifierWatcher` on
+        /// the session bus).
         pub fn new(initial: &MeterReading) -> Result<Self> {
             let rgba = render_icon(initial).to_vec();
-            let icon =
-                tray::Icon::from_rgba(rgba, ICON_SIZE as u32, ICON_SIZE as u32)
-                    .context("building tray icon from RGBA")?;
-            let tooltip = tooltip(initial);
-            let icon = tray::TrayIconBuilder::new()
+            let icon = tray_icon::Icon::from_rgba(rgba, ICON_SIZE as u32, ICON_SIZE as u32)
+                .context("building tray icon from RGBA")?;
+            let icon = tray_icon::TrayIconBuilder::new()
                 .with_icon(icon)
-                .with_tooltip(tooltip)
+                .with_tooltip(tooltip(initial))
                 .build()
-                .context("attaching to system tray (is a tray display available?)")?;
+                .context("attaching to system tray (is a StatusNotifierWatcher available?)")?;
             Ok(Self { icon })
         }
 
         /// Push a fresh icon + tooltip. Cheap enough to call every refresh.
         pub fn update(&self, r: &MeterReading) -> Result<()> {
             let rgba = render_icon(r).to_vec();
-            let icon = tray::Icon::from_rgba(rgba, ICON_SIZE as u32, ICON_SIZE as u32)
+            let icon = tray_icon::Icon::from_rgba(rgba, ICON_SIZE as u32, ICON_SIZE as u32)
                 .context("building tray icon from RGBA")?;
-            self.icon.set_icon(Some(icon)).context("setting tray icon")?;
+            self.icon
+                .set_icon(Some(icon))
+                .context("setting tray icon")?;
             self.icon
                 .set_tooltip(Some(tooltip(r)))
                 .context("setting tray tooltip")?;

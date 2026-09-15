@@ -10,15 +10,20 @@ llmedometer-core = { workspace = true }
 chrono = { workspace = true }
 anyhow = { workspace = true }
 
-# The `tray` crate is wired in when the `tray` feature is enabled. Kept optional
-# so the MVP builds and runs headless (console only) without the GUI toolchain.
-tray = { version = "0.1", optional = true }
+# The `tray-icon` crate (tauri) is wired in when the `tray` feature is enabled.
+# We use its `ksni` backend: a pure D-Bus StatusNotifierItem client (no GTK,
+# no event loop, no system libs) that works on both Wayland and modern X11
+# trays that host SNI items (waybar, Hyprland tray, sway, GNOME, KDE, ...).
+# `default-features = false` drops the GTK/libappindicator/libxdo stack.
+# Kept optional so the MVP builds and runs headless (console only) without the
+# GUI toolchain.
+tray-icon = { version = "0.25", optional = true, default-features = false, features = ["ksni"] }
 # Decodes the bundled brand-mark PNG into RGBA for compositing onto the gauge.
 image = { version = "0.25", optional = true, default-features = false, features = ["png"] }
 
 [features]
 default = []
-tray = ["dep:tray", "dep:image"]
+tray = ["dep:tray-icon", "dep:image"]
 
 [[bin]]
 name = "llmedometer-render-icon"
