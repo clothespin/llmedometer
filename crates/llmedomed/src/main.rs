@@ -130,7 +130,7 @@ fn main() -> Result<()> {
     if want_tray {
         #[cfg(feature = "tray")]
         {
-            return tray::run(&providers, &ctx, cfg.general.refresh_secs.max(1));
+            return tray::run(&cfg, auto_detected, &ctx, cfg.general.refresh_secs.max(1));
         }
         #[cfg(not(feature = "tray"))]
         {
@@ -148,8 +148,11 @@ fn main() -> Result<()> {
 
     let mut backoff: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
 
-    // First render.
-    fetch_into(&providers, &ctx, &store, &mut backoff)?;
+    // First render. One-shot (`--once`) uses the startup-resolved provider list
+    // (already auth-pruned for auto mode); the watch loop below switches to the
+    // live path so credentials re-resolve every cycle.
+    store.clear();
+    fetch_into(&providers, &ctx, &store, &mut backoff);
     print_snapshot(&store, opts);
 
     if cli.once || !cli.watch {
@@ -166,31 +169,70 @@ fn main() -> Result<()> {
         // Per-provider backoff after a rate-limit (the usage endpoint 429s
         // aggressively and stays 429 for a long time — see the README note).
         let mut wait = interval;
-        for np in &providers {
-            if let Some(n) = backoff.get(np.id.as_str()).copied() {
-                let extra = Duration::from_secs(30u64.saturating_mul(1u64 << (n.min(5))));
-                if extra > wait {
-                    wait = extra;
-                }
+        for n in backoff.values() {
+            let n = *n;
+            let extra = Duration::from_secs(30u64.saturating_mul(1u64 << (n.min(5))));
+            if extra > wait {
+                wait = extra;
             }
         }
         std::thread::sleep(wait);
-        fetch_into(&providers, &ctx, &store, &mut backoff)?;
+        // Live cycle: re-resolve credentials + fetch, so token refreshes and
+        // logins/logouts are picked up every interval.
+        live_cycle(&cfg, auto_detected, &ctx, &store, &mut backoff);
         // Clear the screen for a clean in-place update.
         print!("\x1b[2J\x1b[H");
         print_snapshot(&store, opts);
     }
 }
 
-/// Fetch every provider and write results into the store. Failures are recorded
-/// per-provider (degrade, don't crash). Rate-limited providers get a backoff
-/// bump so the next cycle waits longer.
+/// One live cycle: clear the store, re-resolve every provider's credential
+/// (config / env / credential files) and fetch it, writing readings into the
+/// store. This is the poll that keeps a long-running service honest — a token
+/// refresh (Claude Code / Codex rewriting their file) is picked up next cycle,
+/// and a logout drops the provider. Rate-limited providers still get a backoff
+/// bump so the loop's wait time grows.
+fn live_cycle(
+    cfg: &Config,
+    auto: bool,
+    ctx: &FetchContext,
+    store: &MeterStore,
+    backoff: &mut std::collections::HashMap<String, u32>,
+) {
+    use llmedometer_providers::registry::LiveReading;
+
+    store.clear();
+    let readings = if auto {
+        registry::live_auto_readings(ctx)
+    } else {
+        registry::live_readings(cfg, ctx)
+    };
+    for (id, lr) in readings {
+        match lr {
+            LiveReading::Ok(reading) => {
+                backoff.insert(id.clone(), 0);
+                store.insert(&id, reading);
+            }
+            LiveReading::Degraded { reading, error } => {
+                if matches!(error, ProviderError::RateLimited(_)) {
+                    let n = backoff.get(&id).copied().unwrap_or(0);
+                    backoff.insert(id.clone(), (n + 1).min(6));
+                }
+                store.insert(&id, reading);
+            }
+        }
+    }
+}
+
+/// Fetch a fixed, already-resolved provider list (the `--once`/startup path)
+/// into the store. Failures degrade to an offline reading; rate-limited
+/// providers get a backoff bump.
 fn fetch_into(
     providers: &[llmedometer_providers::registry::NamedProvider],
     ctx: &FetchContext,
     store: &MeterStore,
     backoff: &mut std::collections::HashMap<String, u32>,
-) -> Result<()> {
+) {
     for np in providers {
         match np.provider.fetch(ctx) {
             Ok(reading) => {
@@ -198,22 +240,19 @@ fn fetch_into(
                 store.insert(np.id.as_str(), reading);
             }
             Err(e) => {
-                if matches!(e, llmedometer_core::provider::ProviderError::RateLimited(_)) {
+                if matches!(e, ProviderError::RateLimited(_)) {
                     let n = backoff.get(np.id.as_str()).copied().unwrap_or(0);
                     backoff.insert(np.id.clone(), (n + 1).min(6));
                 }
-                // Record a degraded reading so the display shows "offline".
-                let reading = degraded_reading(np, e);
-                store.insert(np.id.as_str(), reading);
+                store.insert(np.id.as_str(), degraded_reading(np, e));
             }
         }
     }
-    Ok(())
 }
 
 fn degraded_reading(
     np: &llmedometer_providers::registry::NamedProvider,
-    e: llmedometer_core::provider::ProviderError,
+    e: ProviderError,
 ) -> llmedometer_core::meter::MeterReading {
     use llmedometer_core::meter::{Capabilities, MeterReading, Status};
     MeterReading {

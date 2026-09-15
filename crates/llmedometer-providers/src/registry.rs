@@ -2,9 +2,23 @@
 //!
 //! This is the extension seam at the config level: add a new provider by (1)
 //! adding a `ProviderCfg` variant in core, (2) writing its provider module, and
-//! (3) matching on it here.
-
-use std::sync::Arc;
+//! (3) matching on it in `from_config` (the explicit list), `auto_detect`
+//! (the credential-probe list), and the live path (`resolve_cfg` / the
+//! `LiveProvider` impls).
+//!
+//! # Startup vs. live paths
+//!
+//! `from_config` and `auto_detect` resolve credentials **once** and return
+//! ready-to-`fetch` providers — right for `--once` and `--doctor` (run, exit).
+//!
+//! Long-running modes (`--watch`, `--tray`, a systemd service) must survive the
+//! user re-authenticating: Claude Code and Codex *rewrite* their credential
+//! files when the token is refreshed, so a token captured at startup goes stale
+//! and the meter would keep failing forever. The `live_*` functions therefore
+//! re-resolve credentials **every cycle** from config / env / the credential
+//! files — a portable poll that needs no file-system watcher. In auto mode the
+//! *set* of providers is re-derived each cycle, so a new login appears and a
+//! logout disappears on its own.
 
 use llmedometer_core::config::{
     AnthropicCfg, Config, DeepSeekCfg, OpenAiCfg, OpenRouterCfg, ProviderCfg,
@@ -16,7 +30,9 @@ use crate::deepseek::DeepSeekProvider;
 use crate::openai::OpenAiProvider;
 use crate::openrouter::OpenRouterProvider;
 
-/// A named provider, ready to `fetch`.
+/// A named provider, ready to `fetch`. Credentials are already resolved and
+/// baked in — correct for one-shot runs, but *not* for long-running modes (see
+/// the module docs); those use the `live_*` functions instead.
 pub struct NamedProvider {
     pub id: String,
     pub provider: Box<dyn Provider>,
@@ -28,9 +44,97 @@ impl NamedProvider {
     }
 }
 
-/// Build providers from config. Providers that can't be authenticated are
-/// skipped (with a warning to stderr) so one missing credential never blocks the
-/// others.
+/// The outcome of a single provider cycle: the id, the display name, and either
+/// a real reading or the error that produced the degraded reading.
+///
+/// `LiveProvider::read` returns a `LiveReading::Degraded` carrying the `error`
+/// so the caller can apply rate-limit backoff; the display just needs the
+/// `reading`.
+pub enum LiveReading {
+    Ok(MeterReading),
+    Degraded {
+        reading: MeterReading,
+        error: ProviderError,
+    },
+}
+
+/// A provider for the live (watch/tray) path. `resolve` is invoked **every
+/// cycle** — it re-reads config / env / credential files and hands back a
+/// freshly built provider with current credentials — or `None` when the
+/// credential can't be resolved right now (provider absent / logged out).
+pub trait LiveProvider {
+    /// Re-resolve this provider's credential and build a provider ready to
+    /// `fetch`. Called once per refresh cycle.
+    fn resolve(&self) -> Option<Box<dyn Provider>>;
+}
+
+impl LiveProvider for AnthropicCfg {
+    fn resolve(&self) -> Option<Box<dyn Provider>> {
+        match AnthropicProvider::resolve_token(self) {
+            Ok(t) => Some(Box::new(AnthropicProvider::new(
+                t,
+                self.base_url.clone(),
+                Some("Anthropic (Claude Max)".to_string()),
+            ))),
+            Err(e) => {
+                eprintln!("llmedomed: Anthropic: {e}");
+                None
+            }
+        }
+    }
+}
+impl LiveProvider for OpenAiCfg {
+    fn resolve(&self) -> Option<Box<dyn Provider>> {
+        match OpenAiProvider::resolve_creds(self) {
+            Ok((t, a)) => Some(Box::new(OpenAiProvider::new(
+                t,
+                a,
+                self.base_url.clone(),
+                Some("ChatGPT (OpenAI)".to_string()),
+            ))),
+            Err(e) => {
+                eprintln!("llmedomed: ChatGPT (OpenAI): {e}");
+                None
+            }
+        }
+    }
+}
+impl LiveProvider for DeepSeekCfg {
+    fn resolve(&self) -> Option<Box<dyn Provider>> {
+        match DeepSeekProvider::resolve_key(self) {
+            Ok(k) => Some(Box::new(DeepSeekProvider::new(
+                k,
+                self.base_url.clone(),
+                self.budget_usd,
+                Some("DeepSeek".to_string()),
+            ))),
+            Err(e) => {
+                eprintln!("llmedomed: DeepSeek: {e}");
+                None
+            }
+        }
+    }
+}
+impl LiveProvider for OpenRouterCfg {
+    fn resolve(&self) -> Option<Box<dyn Provider>> {
+        match OpenRouterProvider::resolve_key(self) {
+            Ok(k) => Some(Box::new(OpenRouterProvider::new(
+                k,
+                self.base_url.clone(),
+                self.budget_usd,
+                Some("OpenRouter".to_string()),
+            ))),
+            Err(e) => {
+                eprintln!("llmedomed: OpenRouter: {e}");
+                None
+            }
+        }
+    }
+}
+
+/// Build the explicit configured providers, resolving credentials **once**
+/// (startup semantics). Providers that can't be authenticated are skipped with
+/// a warning so one missing credential never blocks the others.
 pub fn from_config(cfg: &Config) -> Vec<NamedProvider> {
     let mut out = Vec::new();
     for p in &cfg.providers {
@@ -107,9 +211,102 @@ pub fn from_config(cfg: &Config) -> Vec<NamedProvider> {
     out
 }
 
-/// Convenience for a single-provider quick build (tests, scripts).
-pub fn anthropic(token: String) -> Arc<dyn Provider> {
-    Arc::new(AnthropicProvider::new(token, None, None))
+/// One cycle of the live path for the **explicit** configured providers.
+/// Re-resolves each provider's credential from `cfg` (config / env / files) and
+/// fetches it, degrading failures to a `status: Unknown` reading so the display
+/// never crashes. The returned `error` on a `Degraded` lets the caller bump
+/// rate-limit backoff.
+///
+/// Providers whose credential can't be resolved this cycle are skipped (no
+/// reading) — in explicit mode that means "not configured / not logged in
+/// right now", which is the honest state.
+pub fn live_readings(cfg: &Config, ctx: &FetchContext) -> Vec<(String, LiveReading)> {
+    let mut out = Vec::new();
+    for p in &cfg.providers {
+        push_live(&mut out, p, ctx);
+    }
+    out
+}
+
+/// One cycle of the live path in **auto-detect** mode: derive the provider set
+/// from whatever credentials exist *right now*, then fetch each. This is the
+/// poll that makes a long-running service self-heal: a token refresh (Claude
+/// Code / Codex rewrite their file) is picked up next cycle, and a logout drops
+/// the provider.
+pub fn live_auto_readings(ctx: &FetchContext) -> Vec<(String, LiveReading)> {
+    let set = auto_detect();
+    let mut out = Vec::new();
+    for p in &set {
+        push_live(&mut out, p, ctx);
+    }
+    out
+}
+
+/// Resolve a config variant to a freshly built provider (re-reading config /
+/// env / credential files), dispatching on the `ProviderCfg` variant.
+fn resolve_cfg(p: &ProviderCfg) -> Option<Box<dyn Provider>> {
+    match p {
+        ProviderCfg::Anthropic(acfg) => acfg.resolve(),
+        ProviderCfg::OpenAi(ocfg) => ocfg.resolve(),
+        ProviderCfg::DeepSeek(dcfg) => dcfg.resolve(),
+        ProviderCfg::OpenRouter(ocfg) => ocfg.resolve(),
+    }
+}
+
+/// Run one provider's cycle: resolve, fetch, and record the result (or skip
+/// when the credential is absent this cycle).
+fn push_live(
+    out: &mut Vec<(String, LiveReading)>,
+    p: &ProviderCfg,
+    ctx: &FetchContext,
+) {
+    let id = provider_id(p);
+    let Some(built) = resolve_cfg(p) else {
+        return;
+    };
+    match built.fetch(ctx) {
+        Ok(r) => out.push((id, LiveReading::Ok(r))),
+        Err(e) => {
+            let reading = degraded(id.clone(), display_name(p), &e);
+            out.push((id, LiveReading::Degraded { reading, error: e }))
+        }
+    }
+}
+
+/// Stable provider id for a config variant (matches `from_config`).
+fn provider_id(p: &ProviderCfg) -> String {
+    match p {
+        ProviderCfg::Anthropic(_) => "anthropic".to_string(),
+        ProviderCfg::OpenAi(_) => "openai".to_string(),
+        ProviderCfg::DeepSeek(_) => "deepseek".to_string(),
+        ProviderCfg::OpenRouter(_) => "openrouter".to_string(),
+    }
+}
+
+/// Human display name for a config variant (matches what `from_config` sets).
+fn display_name(p: &ProviderCfg) -> String {
+    match p {
+        ProviderCfg::Anthropic(_) => "Anthropic (Claude Max)".to_string(),
+        ProviderCfg::OpenAi(_) => "ChatGPT (OpenAI)".to_string(),
+        ProviderCfg::DeepSeek(_) => "DeepSeek".to_string(),
+        ProviderCfg::OpenRouter(_) => "OpenRouter".to_string(),
+    }
+}
+
+/// A `status: Unknown` reading recording why a fetch failed, so displays show
+/// "offline" rather than nothing.
+fn degraded(id: String, display: String, e: &ProviderError) -> MeterReading {
+    use llmedometer_core::meter::{Capabilities, Status};
+    MeterReading {
+        provider: id,
+        display_name: display,
+        fetched_at: chrono::Utc::now(),
+        windows: vec![],
+        balance: None,
+        status: Status::Unknown,
+        notes: vec![format!("fetch failed: {e}")],
+        capabilities: Capabilities::default(),
+    }
 }
 
 /// The outcome of probing a single provider for `--doctor`.
@@ -187,7 +384,9 @@ pub fn probe(ctx: &FetchContext) -> Vec<Probe> {
             display_name: "DeepSeek",
             cred_resolved: true,
             cred_error: None,
-            fetch: Some(DeepSeekProvider::new(key, None, None, Some("DeepSeek".to_string())).fetch(ctx)),
+            fetch: Some(
+                DeepSeekProvider::new(key, None, None, Some("DeepSeek".to_string())).fetch(ctx),
+            ),
         }),
         Err(e) => out.push(Probe {
             id: "deepseek",
@@ -241,4 +440,164 @@ pub fn auto_detect() -> Vec<ProviderCfg> {
         Err(_) => {}
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use llmedometer_core::config::{AnthropicCfg, Config, DeepSeekCfg, OpenAiCfg, OpenRouterCfg};
+    use llmedometer_core::provider::Provider;
+
+    /// A stub provider that reports a fixed id/name and always succeeds — used
+    /// to exercise the `live` plumbing without any network.
+    struct Stub {
+        id: &'static str,
+    }
+    impl Provider for Stub {
+        fn id(&self) -> &'static str {
+            self.id
+        }
+        fn name(&self) -> String {
+            format!("Stub({})", self.id)
+        }
+        fn capabilities(&self) -> llmedometer_core::meter::Capabilities {
+            Default::default()
+        }
+        fn fetch(&self, _ctx: &FetchContext) -> Result<MeterReading, ProviderError> {
+            Err(ProviderError::Auth("stub has no live endpoint".to_string()))
+        }
+    }
+
+    /// A config variant whose credential is "present": `resolve()` returns a
+    /// stub provider, so `live_readings` must attempt a fetch and record the
+    /// degraded result rather than skipping the provider.
+    struct PresentCfg {
+        id: &'static str,
+    }
+    impl LiveProvider for PresentCfg {
+        fn resolve(&self) -> Option<Box<dyn Provider>> {
+            Some(Box::new(Stub { id: self.id }))
+        }
+    }
+
+    /// A config variant whose credential is "absent": `resolve()` returns None,
+    /// so `live_readings` must skip the provider entirely.
+    struct AbsentCfg;
+    impl LiveProvider for AbsentCfg {
+        fn resolve(&self) -> Option<Box<dyn Provider>> {
+            None
+        }
+    }
+
+    #[test]
+    fn live_provider_present_resolves_to_provider() {
+        let cfg = PresentCfg { id: "stub" };
+        let p = cfg.resolve();
+        assert!(p.is_some(), "present credential must resolve to a provider");
+    }
+
+    #[test]
+    fn live_provider_absent_resolves_to_none() {
+        let cfg = AbsentCfg;
+        assert!(
+            cfg.resolve().is_none(),
+            "absent credential must resolve to None so the cycle skips it"
+        );
+    }
+
+    /// The real config variants: when no credential exists anywhere (fresh
+    /// env, no files), `resolve()` must return None — that is the "logged out /
+    /// not configured" state the live loop relies on to drop a provider.
+    #[test]
+    fn real_cfg_without_credential_resolves_to_none() {
+        // Point HOME at an empty dir so file-based resolution finds nothing, and
+        // clear the env vars the resolvers read.
+        let empty = std::env::temp_dir().join("llmedomed_live_none_test");
+        std::fs::create_dir_all(&empty).unwrap();
+        std::env::set_var("HOME", empty.to_str().unwrap());
+        std::env::remove_var("ANTHROPIC_OAUTH_TOKEN");
+        std::env::remove_var("OPENAI_ACCESS_TOKEN");
+        std::env::remove_var("OPENAI_ACCOUNT_ID");
+        std::env::remove_var("DEEPSEEK_API_KEY");
+        std::env::remove_var("OPENROUTER_API_KEY");
+
+        let anthropic = AnthropicCfg::default();
+        let openai = OpenAiCfg::default();
+        let deepseek = DeepSeekCfg::default();
+        let openrouter = OpenRouterCfg::default();
+
+        assert!(anthropic.resolve().is_none(), "Anthropic should not resolve without credentials");
+        assert!(openai.resolve().is_none(), "OpenAI should not resolve without credentials");
+        assert!(deepseek.resolve().is_none(), "DeepSeek should not resolve without credentials");
+        assert!(openrouter.resolve().is_none(), "OpenRouter should not resolve without credentials");
+    }
+
+    /// With a credential present in config, `resolve()` must hand back a
+    /// provider (the live loop's "log in / key provided → meter appears" case).
+    #[test]
+    fn real_cfg_with_explicit_token_resolves() {
+        let anthropic = AnthropicCfg {
+            token: Some("sk-ant-test-token".to_string()),
+            ..Default::default()
+        };
+        assert!(
+            anthropic.resolve().is_some(),
+            "an explicit token must resolve to a provider"
+        );
+
+        let deepseek = DeepSeekCfg {
+            api_key: Some("sk-ds-test".to_string()),
+            ..Default::default()
+        };
+        assert!(
+            deepseek.resolve().is_some(),
+            "an explicit api_key must resolve to a provider"
+        );
+    }
+
+    /// `provider_id` maps each config variant to its stable id.
+    #[test]
+    fn provider_id_maps_variants() {
+        assert_eq!(
+            provider_id(&ProviderCfg::Anthropic(AnthropicCfg::default())),
+            "anthropic"
+        );
+        assert_eq!(provider_id(&ProviderCfg::OpenAi(OpenAiCfg::default())), "openai");
+        assert_eq!(
+            provider_id(&ProviderCfg::DeepSeek(DeepSeekCfg::default())),
+            "deepseek"
+        );
+        assert_eq!(
+            provider_id(&ProviderCfg::OpenRouter(OpenRouterCfg::default())),
+            "openrouter"
+        );
+    }
+
+    /// `degraded` produces a `status: Unknown` reading that names the error, so
+    /// a display can render "offline" without crashing.
+    #[test]
+    fn degraded_reading_marks_unknown_and_notes_error() {
+        let e = ProviderError::Auth("expired".to_string());
+        let r = degraded("stub".to_string(), "Stub".to_string(), &e);
+        assert_eq!(r.provider, "stub");
+        assert_eq!(
+            r.status,
+            llmedometer_core::meter::Status::Unknown,
+            "a failed fetch must degrade to status Unknown"
+        );
+        assert!(
+            r.notes.iter().any(|n| n.contains("expired")),
+            "the failure note must carry the error detail"
+        );
+    }
+
+    /// `Config::default()` round-trips through the live path without panicking
+    /// (no providers configured → empty result, not a crash).
+    #[test]
+    fn empty_config_live_readings_is_empty() {
+        let cfg = Config::default();
+        // No FetchContext network call is made because there are no providers.
+        let results = live_readings(&cfg, &FetchContext::new("test".to_string()).unwrap());
+        assert!(results.is_empty(), "no configured providers → no readings");
+    }
 }

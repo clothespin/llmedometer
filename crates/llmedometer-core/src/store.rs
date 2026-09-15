@@ -29,6 +29,13 @@ impl MeterStore {
         self.inner.read().expect("store poisoned").get(id).cloned()
     }
 
+    /// Drop every stored reading. Used at the start of each live cycle so a
+    /// provider that has disappeared (e.g. logged out in auto mode) does not
+    /// keep showing a stale reading.
+    pub fn clear(&self) {
+        self.inner.write().expect("store poisoned").clear();
+    }
+
     /// A snapshot of all readings, sorted by provider id for stable rendering.
     pub fn snapshot(&self) -> Vec<MeterReading> {
         let mut v: Vec<MeterReading> =
