@@ -18,6 +18,8 @@ use llmedometer_providers::registry;
 #[cfg(feature = "tray")]
 mod tray;
 
+mod doctor;
+
 #[derive(Parser, Debug)]
 #[command(
     name = "llmedomed",
@@ -51,6 +53,11 @@ struct Cli {
     #[arg(long)]
     json: bool,
 
+    /// Diagnose all known providers: report working, detected-but-failing, and
+    /// not-detected, with reasons and fix hints. Then exit.
+    #[arg(long, conflicts_with = "watch")]
+    doctor: bool,
+
     /// Refresh interval in seconds (watch mode).
     #[arg(short = 'i', long, default_value_t = 30)]
     interval: u64,
@@ -68,6 +75,24 @@ fn main() -> Result<()> {
         "llmedomed/0.1 (+https://github.com/llmedomed)".to_string(),
     )
     .unwrap();
+
+    // Doctor mode: probe every known provider end-to-end and report what works,
+    // what is detected-but-failing, and what is not detected, then exit.
+    // Independent of the configured provider list so an absent provider is
+    // explained rather than merely missing.
+    if cli.doctor {
+        let color = !cfg.general.no_color
+            && std::io::IsTerminal::is_terminal(&std::io::stdout());
+        let probes = registry::probe(&ctx);
+        println!("{}", doctor::render(&probes, color));
+        // Exit non-zero when nothing is working, so scripts can detect it.
+        let any_working = probes.iter().any(|p| matches!(p.fetch, Some(Ok(_))));
+        return if any_working {
+            Ok(())
+        } else {
+            Err(anyhow::anyhow!("no providers working — see the report above"))
+        };
+    }
 
     let mut providers = registry::from_config(&cfg);
     if auto_detected {

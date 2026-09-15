@@ -9,8 +9,8 @@ use std::sync::Arc;
 use llmedometer_core::config::{
     AnthropicCfg, Config, DeepSeekCfg, OpenAiCfg, OpenRouterCfg, ProviderCfg,
 };
-use llmedometer_core::provider::Provider;
-
+use llmedometer_core::meter::MeterReading;
+use llmedometer_core::provider::{FetchContext, Provider, ProviderError};
 use crate::anthropic::AnthropicProvider;
 use crate::deepseek::DeepSeekProvider;
 use crate::openai::OpenAiProvider;
@@ -110,6 +110,112 @@ pub fn from_config(cfg: &Config) -> Vec<NamedProvider> {
 /// Convenience for a single-provider quick build (tests, scripts).
 pub fn anthropic(token: String) -> Arc<dyn Provider> {
     Arc::new(AnthropicProvider::new(token, None, None))
+}
+
+/// The outcome of probing a single provider for `--doctor`.
+pub struct Probe {
+    /// Stable provider id (`"anthropic"`, `"openai"`, ...).
+    pub id: &'static str,
+    /// Human display name (matches what `from_config` uses).
+    pub display_name: &'static str,
+    /// Whether the credential was resolved locally (config / env / file).
+    pub cred_resolved: bool,
+    /// Why the credential could not be resolved (None when it resolved).
+    pub cred_error: Option<String>,
+    /// The live fetch result: `Ok(reading)` when working, `Err(error)` when
+    /// the credential was resolved but the provider rejected the request.
+    pub fetch: Option<Result<MeterReading, ProviderError>>,
+}
+
+/// Probe every provider llmedometer knows about, end to end: resolve the
+/// credential the same way `auto_detect` does, and — when that succeeds —
+/// attempt one real fetch. Used by `--doctor` to report which providers are
+/// working, which are detected-but-failing, and which are not detected at all.
+///
+/// This is independent of the user's configured provider list: doctor always
+/// reports on the full set of known providers so it can explain *why* a
+/// provider is absent (missing key, expired token, ...) rather than just
+/// showing what happened to be configured.
+pub fn probe(ctx: &FetchContext) -> Vec<Probe> {
+    let mut out = Vec::new();
+    match AnthropicProvider::resolve_token(&AnthropicCfg::default()) {
+        Ok(token) => out.push(Probe {
+            id: "anthropic",
+            display_name: "Anthropic (Claude Max)",
+            cred_resolved: true,
+            cred_error: None,
+            fetch: Some(
+                AnthropicProvider::new(token, None, Some("Anthropic (Claude Max)".to_string()))
+                    .fetch(ctx),
+            ),
+        }),
+        Err(e) => out.push(Probe {
+            id: "anthropic",
+            display_name: "Anthropic (Claude Max)",
+            cred_resolved: false,
+            cred_error: Some(e.to_string()),
+            fetch: None,
+        }),
+    }
+    match OpenAiProvider::resolve_creds(&OpenAiCfg::default()) {
+        Ok((token, account)) => out.push(Probe {
+            id: "openai",
+            display_name: "ChatGPT (OpenAI)",
+            cred_resolved: true,
+            cred_error: None,
+            fetch: Some(
+                OpenAiProvider::new(
+                    token,
+                    account,
+                    None,
+                    Some("ChatGPT (OpenAI)".to_string()),
+                )
+                .fetch(ctx),
+            ),
+        }),
+        Err(e) => out.push(Probe {
+            id: "openai",
+            display_name: "ChatGPT (OpenAI)",
+            cred_resolved: false,
+            cred_error: Some(e.to_string()),
+            fetch: None,
+        }),
+    }
+    match DeepSeekProvider::resolve_key(&DeepSeekCfg::default()) {
+        Ok(key) => out.push(Probe {
+            id: "deepseek",
+            display_name: "DeepSeek",
+            cred_resolved: true,
+            cred_error: None,
+            fetch: Some(DeepSeekProvider::new(key, None, None, Some("DeepSeek".to_string())).fetch(ctx)),
+        }),
+        Err(e) => out.push(Probe {
+            id: "deepseek",
+            display_name: "DeepSeek",
+            cred_resolved: false,
+            cred_error: Some(e.to_string()),
+            fetch: None,
+        }),
+    }
+    match OpenRouterProvider::resolve_key(&OpenRouterCfg::default()) {
+        Ok(key) => out.push(Probe {
+            id: "openrouter",
+            display_name: "OpenRouter",
+            cred_resolved: true,
+            cred_error: None,
+            fetch: Some(
+                OpenRouterProvider::new(key, None, None, Some("OpenRouter".to_string())).fetch(ctx),
+            ),
+        }),
+        Err(e) => out.push(Probe {
+            id: "openrouter",
+            display_name: "OpenRouter",
+            cred_resolved: false,
+            cred_error: Some(e.to_string()),
+            fetch: None,
+        }),
+    }
+    out
 }
 
 /// Enable every provider whose credential can be resolved on this machine,
