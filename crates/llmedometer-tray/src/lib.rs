@@ -173,15 +173,44 @@ pub fn composite_mark(
     out
 }
 
-/// Build the final tray icon for a reading: gauge ring (status color + fill)
-/// with the Anthropic brand mark composited in the center.
+/// Scale the brand mark (a square RGBA buffer) to the full icon size,
+/// nearest-neighbour, preserving alpha.
+fn scale_to_full(mark_rgba: &[u8], mark_w: usize) -> [u8; ICON_SIZE * ICON_SIZE * 4] {
+    let mut out = [0u8; ICON_SIZE * ICON_SIZE * 4];
+    if mark_rgba.len() != mark_w * mark_w * 4 || mark_w == 0 {
+        return out;
+    }
+    for y in 0..ICON_SIZE {
+        for x in 0..ICON_SIZE {
+            let sx = (x as f32 / ICON_SIZE as f32 * mark_w as f32)
+                .min(mark_w as f32 - 1.0) as usize;
+            let sy = (y as f32 / ICON_SIZE as f32 * mark_w as f32)
+                .min(mark_w as f32 - 1.0) as usize;
+            let s = (sy * mark_w + sx) * 4;
+            let d = (y * ICON_SIZE + x) * 4;
+            out[d..d + 4].copy_from_slice(&mark_rgba[s..s + 4]);
+        }
+    }
+    out
+}
+
+/// Build the final tray icon for a reading: the Anthropic brand mark at full
+/// icon size as the base, with the gauge ring (status color + fill) drawn on
+/// top so both the mark and the progress ring stay visible.
 #[cfg(feature = "tray")]
 pub fn render_icon(r: &MeterReading) -> [u8; ICON_SIZE * ICON_SIZE * 4] {
-    let gauge = render_gauge(ICON_SIZE, gauge_fraction(r).unwrap_or(0.0), r.status);
-    match load_mark(ICON_SIZE) {
-        Some((mark, mark_w)) => composite_mark(&gauge, &mark, mark_w, 30),
-        None => gauge,
+    let mut icon = match load_mark(ICON_SIZE) {
+        Some((mark, mark_w)) => scale_to_full(&mark, mark_w),
+        None => [0u8; ICON_SIZE * ICON_SIZE * 4],
+    };
+    let ring = render_gauge(ICON_SIZE, gauge_fraction(r).unwrap_or(0.0), r.status);
+    // Ring pixels are fully opaque → overwrite the mark where the ring lands.
+    for (d, p) in icon.iter_mut().zip(ring.iter()) {
+        if *p > 0 {
+            *d = *p;
+        }
     }
+    icon
 }
 
 /// Build the tray tooltip text for a provider's latest reading.
