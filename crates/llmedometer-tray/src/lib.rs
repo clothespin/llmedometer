@@ -189,9 +189,11 @@ pub fn render_bar(fraction: f64, status: Status) -> [u8; ICON_SIZE * ICON_SIZE *
     let (r, g, b) = status_rgb(status);
     let x0 = ICON_SIZE - BAR_MARGIN - BAR_W;
     let x1 = ICON_SIZE - BAR_MARGIN;
-    let top = BAR_MARGIN;
-    let bottom = ICON_SIZE - BAR_MARGIN;
-    let bar_h = bottom - top;
+    // Bar height = 80% of the full icon span (previously edge-to-edge),
+    // vertically centered so it reads shorter than the icon.
+    let bar_h = ((ICON_SIZE - 2 * BAR_MARGIN) as f64 * 0.8) as usize;
+    let top = (ICON_SIZE - bar_h) / 2;
+    let bottom = top + bar_h;
     let fill = (fraction.clamp(0.0, 1.0) * bar_h as f64).round() as usize;
     for y in top..bottom {
         let from_top = y - top;
