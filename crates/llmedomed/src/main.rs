@@ -209,9 +209,7 @@ fn load_config(path: Option<&std::path::Path>, interval: u64) -> Result<Config> 
             watch: false,
             no_color: false,
         },
-        providers: vec![ProviderCfg::Anthropic(
-            llmedometer_core::config::AnthropicCfg::default(),
-        )],
+        providers: Vec::new(),
     };
 
     if let Some(p) = path {
@@ -219,5 +217,18 @@ fn load_config(path: Option<&std::path::Path>, interval: u64) -> Result<Config> 
         let parsed: Config = toml::from_str(&raw).with_context(|| format!("parsing {p:?}"))?;
         cfg = parsed;
     }
+
+    // If no providers were explicitly requested, enable every provider whose
+    // credential is resolvable on this machine (env var or credential file),
+    // and fall back to Anthropic (the original default) if none are found.
+    if cfg.providers.is_empty() {
+        cfg.providers = registry::auto_detect();
+        if cfg.providers.is_empty() {
+            cfg.providers = vec![ProviderCfg::Anthropic(
+                llmedometer_core::config::AnthropicCfg::default(),
+            )];
+        }
+    }
+
     Ok(cfg)
 }

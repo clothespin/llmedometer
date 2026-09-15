@@ -250,32 +250,33 @@ A system-tray module using the [`tray`](https://docs.rs/tray) crate (cross-platf
 
 ## Configuration & credentials
 
-Config is TOML. Secrets are **never** committed (see `.gitignore`); credentials resolve in this order:
+**No config required.** Run `llmedomed` bare and it auto-enables every provider whose credential it can find on the machine — a Claude Code login, a Codex token, or an API key in the environment — and shows a meter for each, skipping the rest. Add a `config.toml` only to narrow the set, point a provider at a custom endpoint, or set a budget denominator.
 
-1. Explicit in `config.toml` (for local dev only; warn loudly if present).
-2. Environment variables: `ANTHROPIC_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`.
-3. Provider credential files: Claude Code token at `~/.claude/.credentials.json`.
+When a config is given, credentials resolve in this order:
+
+1. Explicit in `config.toml` (for local dev only).
+2. Environment variables: `ANTHROPIC_OAUTH_TOKEN`, `OPENAI_ACCESS_TOKEN`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY` (plus `OPENAI_ACCOUNT_ID` for the ChatGPT path).
+3. Provider credential files: Claude Code token at `~/.claude/.credentials.json`; ChatGPT token + account id at `~/.codex/auth.json`.
 
 ```toml
-# config.example.toml
+# config.toml — every section optional; only list the providers you want
 [general]
 refresh_secs = 30
-console = true          # enable console module
-tui = false             # enable TUI watch mode
-tray = true             # enable tray module (feature-gated build)
 
-[[providers.anthropic]]
-auth = "oauth"          # "oauth" | "api_key"
-# token = "..."         # resolved from env / ~/.claude/.credentials.json
+# kind tags are snake_case: anthropic | open_ai | deep_seek | open_router
+[[providers]]
+kind = "anthropic"
 
-[[providers.openai]]
-auth = "api_key"        # "api_key" | "subscription"
-# key = "..."           # from OPENAI_API_KEY
+[[providers]]
+kind = "open_ai"        # ChatGPT / Codex subscription usage
 
-[[providers.deepseek]]
-auth = "api_key"
-# key = "..."           # from DEEPSEEK_API_KEY
+[[providers]]
+kind = "deep_seek"
 # budget_usd = 50.0     # optional denominator for the balance gauge
+
+[[providers]]
+kind = "open_router"
+# budget_usd = 100.0    # optional, when the key has no credit limit
 ```
 
 ---

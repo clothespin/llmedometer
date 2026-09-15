@@ -6,7 +6,9 @@
 
 use std::sync::Arc;
 
-use llmedometer_core::config::{Config, ProviderCfg};
+use llmedometer_core::config::{
+    AnthropicCfg, Config, DeepSeekCfg, OpenAiCfg, OpenRouterCfg, ProviderCfg,
+};
 use llmedometer_core::provider::Provider;
 
 use crate::anthropic::AnthropicProvider;
@@ -108,4 +110,29 @@ pub fn from_config(cfg: &Config) -> Vec<NamedProvider> {
 /// Convenience for a single-provider quick build (tests, scripts).
 pub fn anthropic(token: String) -> Arc<dyn Provider> {
     Arc::new(AnthropicProvider::new(token, None, None))
+}
+
+/// Enable every provider whose credential can be resolved on this machine,
+/// using default (env/file) credential lookup. Used when the user supplies no
+/// explicit provider list, so a meter appears for each provider that is
+/// actually logged in / keyed — and no meter for the rest.
+pub fn auto_detect() -> Vec<ProviderCfg> {
+    let mut out = Vec::new();
+    match AnthropicProvider::resolve_token(&AnthropicCfg::default()) {
+        Ok(_) => out.push(ProviderCfg::Anthropic(AnthropicCfg::default())),
+        Err(_) => {}
+    }
+    match OpenAiProvider::resolve_creds(&OpenAiCfg::default()) {
+        Ok(_) => out.push(ProviderCfg::OpenAi(OpenAiCfg::default())),
+        Err(_) => {}
+    }
+    match DeepSeekProvider::resolve_key(&DeepSeekCfg::default()) {
+        Ok(_) => out.push(ProviderCfg::DeepSeek(DeepSeekCfg::default())),
+        Err(_) => {}
+    }
+    match OpenRouterProvider::resolve_key(&OpenRouterCfg::default()) {
+        Ok(_) => out.push(ProviderCfg::OpenRouter(OpenRouterCfg::default())),
+        Err(_) => {}
+    }
+    out
 }
