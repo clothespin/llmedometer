@@ -24,6 +24,9 @@ use llmedometer_core::config::{
     AnthropicCfg, Config, DeepSeekCfg, OpenAiCfg, OpenRouterCfg, ProviderCfg,
 };
 use llmedometer_core::meter::MeterReading;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
 use llmedometer_core::provider::{FetchContext, Provider, ProviderError};
 use crate::anthropic::AnthropicProvider;
 use crate::deepseek::DeepSeekProvider;
@@ -220,10 +223,14 @@ pub fn from_config(cfg: &Config) -> Vec<NamedProvider> {
 /// Providers whose credential can't be resolved this cycle are skipped (no
 /// reading) — in explicit mode that means "not configured / not logged in
 /// right now", which is the honest state.
-pub fn live_readings(cfg: &Config, ctx: &FetchContext) -> Vec<(String, LiveReading)> {
+pub fn live_readings(
+    cfg: &Config,
+    ctx: &FetchContext,
+    gate: &mut AuthGate,
+) -> Vec<(String, LiveReading)> {
     let mut out = Vec::new();
     for p in &cfg.providers {
-        push_live(&mut out, p, ctx);
+        push_live(&mut out, p, ctx, gate);
     }
     out
 }
@@ -233,11 +240,11 @@ pub fn live_readings(cfg: &Config, ctx: &FetchContext) -> Vec<(String, LiveReadi
 /// poll that makes a long-running service self-heal: a token refresh (Claude
 /// Code / Codex rewrite their file) is picked up next cycle, and a logout drops
 /// the provider.
-pub fn live_auto_readings(ctx: &FetchContext) -> Vec<(String, LiveReading)> {
+pub fn live_auto_readings(ctx: &FetchContext, gate: &mut AuthGate) -> Vec<(String, LiveReading)> {
     let set = auto_detect();
     let mut out = Vec::new();
     for p in &set {
-        push_live(&mut out, p, ctx);
+        push_live(&mut out, p, ctx, gate);
     }
     out
 }
@@ -253,20 +260,79 @@ fn resolve_cfg(p: &ProviderCfg) -> Option<Box<dyn Provider>> {
     }
 }
 
-/// Run one provider's cycle: resolve, fetch, and record the result (or skip
-/// when the credential is absent this cycle).
+/// The raw credential material for a config variant, as an opaque string (the
+/// token / key / account, whatever `resolve` would use), or `None` when the
+/// credential is absent this cycle. This is the input to the `AuthGate`
+/// fingerprint: two cycles with the *same* material produce the same
+/// fingerprint, so a block on one applies to the other; a refresh changes the
+/// material and lifts the block.
+fn credential_material(p: &ProviderCfg) -> Option<String> {
+    match p {
+        ProviderCfg::Anthropic(acfg) => match AnthropicProvider::resolve_token(acfg) {
+            Ok(t) => Some(t),
+            Err(_) => None,
+        },
+        ProviderCfg::OpenAi(ocfg) => match OpenAiProvider::resolve_creds(ocfg) {
+            Ok((t, a)) => Some(format!("{t}\u{1f}{a}")),
+            Err(_) => None,
+        },
+        ProviderCfg::DeepSeek(dcfg) => match DeepSeekProvider::resolve_key(dcfg) {
+            Ok(k) => Some(k),
+            Err(_) => None,
+        },
+        ProviderCfg::OpenRouter(ocfg) => match OpenRouterProvider::resolve_key(ocfg) {
+            Ok(k) => Some(k),
+            Err(_) => None,
+        },
+    }
+}
+
+/// Run one provider's cycle: gate check, resolve, fetch, and record the result.
+///
+/// The `gate` enforces the "expired credential = not in use" rule: if this
+/// provider's credential previously failed with `ProviderError::Auth` and the
+/// credential material is unchanged, the provider is **skipped** (no network
+/// call, no reading) instead of being retried forever. Once the credential
+/// changes (token refreshed / file rewritten) its fingerprint differs, the
+/// block no longer matches, and the provider is fetched again. Transient
+/// failures (429 / 5xx / IO) still degrade the provider — it stays visible as
+/// offline — and the caller applies backoff.
 fn push_live(
     out: &mut Vec<(String, LiveReading)>,
     p: &ProviderCfg,
     ctx: &FetchContext,
+    gate: &mut AuthGate,
 ) {
     let id = provider_id(p);
+    // Resolve the credential material once: it both tells us whether the
+    // provider is present this cycle and gives us the gate fingerprint.
+    let Some(material) = credential_material(p) else {
+        return; // credential absent → not in use right now
+    };
+    let fp = fingerprint_of(Some(&material));
+    if gate.blocked(&id, &fp) {
+        // Auth-failed and unchanged → pruned. No network call this cycle.
+        return;
+    }
+    // (Re)build the provider to fetch. `resolve` re-reads config / env / files,
+    // so a credential refreshed since the last cycle is picked up here.
     let Some(built) = resolve_cfg(p) else {
         return;
     };
     match built.fetch(ctx) {
-        Ok(r) => out.push((id, LiveReading::Ok(r))),
+        Ok(r) => {
+            gate.clear(&id);
+            out.push((id, LiveReading::Ok(r)));
+        }
         Err(e) => {
+            if matches!(&e, ProviderError::Auth(_)) {
+                // Expired / invalid credential → block until it changes. This is
+                // "not in use", not "unhealthy": no degraded reading, no retry.
+                gate.record_auth_failure(&id, &fp);
+                return;
+            }
+            // Transient (429 / 5xx / IO) → degrade the provider (keep it visible
+            // as offline) and let the caller apply backoff.
             let reading = degraded(id.clone(), display_name(p), &e);
             out.push((id, LiveReading::Degraded { reading, error: e }))
         }
@@ -280,6 +346,66 @@ fn provider_id(p: &ProviderCfg) -> String {
         ProviderCfg::OpenAi(_) => "openai".to_string(),
         ProviderCfg::DeepSeek(_) => "deepseek".to_string(),
         ProviderCfg::OpenRouter(_) => "openrouter".to_string(),
+    }
+}
+
+/// A stable hash of a single resolved credential (a token or an API key).
+/// Empty string when the credential is absent — callers treat that as
+/// "nothing to block on".
+fn fingerprint_of<T: Hash>(cred: Option<T>) -> String {
+    match cred {
+        Some(c) => {
+            let mut h = DefaultHasher::new();
+            c.hash(&mut h);
+            format!("{:x}", h.finish())
+        }
+        None => String::new(),
+    }
+}
+
+/// Remembers credentials that have failed with `ProviderError::Auth` so the
+/// daemon **stops re-fetching them** until the credential material actually
+/// changes (token refreshed, file rewritten). This is the "expired login
+/// token = not in use" rule: the provider is pruned from the meter (no
+/// network call, no degraded reading) rather than retried forever, and it
+/// reappears automatically the cycle a fresh credential shows up.
+///
+/// Distinct from transient failures (429 / 5xx), which still degrade the
+/// provider — keep it visible as offline — and back off. Only an `Auth`
+/// failure blocks a credential here.
+#[derive(Default)]
+pub struct AuthGate {
+    /// provider id -> fingerprint of the credential that failed auth.
+    blocked: std::collections::HashMap<String, String>,
+}
+
+impl AuthGate {
+    pub fn new() -> Self {
+        Self {
+            blocked: std::collections::HashMap::new(),
+        }
+    }
+
+    /// True when this provider's credential is currently blocked (auth-failed
+    /// and unchanged since). An empty fingerprint is never blocked.
+    pub fn blocked(&self, id: &str, fp: &str) -> bool {
+        if fp.is_empty() {
+            return false;
+        }
+        self.blocked.get(id).map(|b| b == fp).unwrap_or(false)
+    }
+
+    /// Record that this provider's current credential failed auth.
+    pub fn record_auth_failure(&mut self, id: &str, fp: &str) {
+        if !fp.is_empty() {
+            self.blocked.insert(id.to_string(), fp.to_string());
+        }
+    }
+
+    /// Clear the block for a provider (after a successful fetch, or when its
+    /// credential changes and is re-tried).
+    pub fn clear(&mut self, id: &str) {
+        self.blocked.remove(id);
     }
 }
 
@@ -597,7 +723,35 @@ mod tests {
     fn empty_config_live_readings_is_empty() {
         let cfg = Config::default();
         // No FetchContext network call is made because there are no providers.
-        let results = live_readings(&cfg, &FetchContext::new("test".to_string()).unwrap());
+        let mut gate = AuthGate::new();
+        let results =
+            live_readings(&cfg, &FetchContext::new("test".to_string()).unwrap(), &mut gate);
         assert!(results.is_empty(), "no configured providers → no readings");
+    }
+
+    /// `AuthGate`: a credential that fails auth is blocked while its material is
+    /// unchanged, re-fetched the cycle the material changes (token refresh), and
+    /// never blocked when the material is absent.
+    #[test]
+    fn auth_gate_blocks_until_credential_changes() {
+        let mut g = AuthGate::new();
+        // Empty fingerprint is never blocked (nothing to block on).
+        assert!(!g.blocked("openai", ""));
+        g.record_auth_failure("openai", ""); // no-op for empty material
+        assert!(!g.blocked("openai", ""), "empty material is never blocked");
+
+        // A real fingerprint blocks while unchanged…
+        g.record_auth_failure("openai", "fp-A");
+        assert!(g.blocked("openai", "fp-A"), "same credential → blocked");
+        assert!(!g.blocked("anthropic", "fp-A"), "block is per-provider");
+
+        // …but a different (refreshed) credential lifts the block.
+        assert!(!g.blocked("openai", "fp-B"), "changed credential → not blocked");
+
+        // A successful fetch clears the block even for the same fingerprint.
+        g.record_auth_failure("openai", "fp-A");
+        assert!(g.blocked("openai", "fp-A"));
+        g.clear("openai");
+        assert!(!g.blocked("openai", "fp-A"), "cleared after success");
     }
 }

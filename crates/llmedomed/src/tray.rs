@@ -11,16 +11,22 @@ use anyhow::Result;
 use llmedometer_core::config::Config;
 use llmedometer_core::meter::MeterReading;
 use llmedometer_core::provider::{FetchContext, ProviderError};
-use llmedometer_providers::registry::{self, LiveReading};
+use llmedometer_providers::registry::{self, AuthGate, LiveReading};
 use llmedometer_tray::TrayRuntime;
 
 /// Run the tray loop. Returns when the tray can't attach or on Ctrl-C.
-pub fn run(cfg: &Config, auto: bool, ctx: &FetchContext, refresh_secs: u64) -> Result<()> {
+pub fn run(
+    cfg: &Config,
+    auto: bool,
+    ctx: &FetchContext,
+    refresh_secs: u64,
+    gate: &mut AuthGate,
+) -> Result<()> {
     let interval = Duration::from_secs(refresh_secs.max(1));
     let mut backoff: HashMap<String, u32> = HashMap::new();
 
     // Initial live cycle (re-resolves credentials + fetches).
-    let readings = cycle_readings(cfg, auto, ctx, &mut backoff);
+    let readings = cycle_readings(cfg, auto, ctx, &mut backoff, gate);
     let primary = llmedometer_tray::primary(&readings)
         .ok_or_else(|| anyhow::anyhow!("no readings to show in the tray"))?;
 
@@ -49,7 +55,7 @@ pub fn run(cfg: &Config, auto: bool, ctx: &FetchContext, refresh_secs: u64) -> R
         }
         std::thread::sleep(wait);
 
-        let readings = cycle_readings(cfg, auto, ctx, &mut backoff);
+        let readings = cycle_readings(cfg, auto, ctx, &mut backoff, gate);
         if let Some(r) = llmedometer_tray::primary(&readings) {
             if let Err(e) = runtime.update(r) {
                 // A transient tray glitch shouldn't kill the loop; log and continue.
@@ -67,11 +73,12 @@ fn cycle_readings(
     auto: bool,
     ctx: &FetchContext,
     backoff: &mut HashMap<String, u32>,
+    gate: &mut AuthGate,
 ) -> Vec<MeterReading> {
     let readings = if auto {
-        registry::live_auto_readings(ctx)
+        registry::live_auto_readings(ctx, gate)
     } else {
-        registry::live_readings(cfg, ctx)
+        registry::live_readings(cfg, ctx, gate)
     };
     readings
         .into_iter()

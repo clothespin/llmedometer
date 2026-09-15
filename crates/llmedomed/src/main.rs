@@ -153,7 +153,8 @@ fn main() -> Result<()> {
     if want_tray {
         #[cfg(feature = "tray")]
         {
-            return tray::run(&cfg, auto_detected, &ctx, cfg.general.refresh_secs.max(1));
+            let mut gate = registry::AuthGate::new();
+            return tray::run(&cfg, auto_detected, &ctx, cfg.general.refresh_secs.max(1), &mut gate);
         }
         #[cfg(not(feature = "tray"))]
         {
@@ -170,6 +171,11 @@ fn main() -> Result<()> {
     };
 
     let mut backoff: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    // Remembers credentials that failed auth (expired token / bad key) so the
+    // live cycle stops re-fetching them until the credential on disk actually
+    // changes — an expired login token means "not in use", so we prune rather
+    // than retry forever.
+    let mut gate = registry::AuthGate::new();
 
     // First render. One-shot (`--once`) uses the startup-resolved provider list
     // (already auth-pruned for auto mode); the watch loop below switches to the
@@ -202,7 +208,7 @@ fn main() -> Result<()> {
         std::thread::sleep(wait);
         // Live cycle: re-resolve credentials + fetch, so token refreshes and
         // logins/logouts are picked up every interval.
-        live_cycle(&cfg, auto_detected, &ctx, &store, &mut backoff);
+        live_cycle(&cfg, auto_detected, &ctx, &store, &mut backoff, &mut gate);
         // Publish the snapshot for the lightweight display modes (waybar,
         // mako, `--serve`, `--jsonl`) — they read this file, no network.
         write_state(&store, &state_path);
@@ -223,20 +229,25 @@ fn main() -> Result<()> {
 /// refresh (Claude Code / Codex rewriting their file) is picked up next cycle,
 /// and a logout drops the provider. Rate-limited providers still get a backoff
 /// bump so the loop's wait time grows.
+///
+/// `gate` enforces the "expired credential = not in use" rule: a credential
+/// that failed auth is pruned (no network call, no reading) until its material
+/// changes, while a transient 429/5xx still degrades the provider and backs off.
 fn live_cycle(
     cfg: &Config,
     auto: bool,
     ctx: &FetchContext,
     store: &MeterStore,
     backoff: &mut std::collections::HashMap<String, u32>,
+    gate: &mut registry::AuthGate,
 ) {
     use llmedometer_providers::registry::LiveReading;
 
     store.clear();
     let readings = if auto {
-        registry::live_auto_readings(ctx)
+        registry::live_auto_readings(ctx, gate)
     } else {
-        registry::live_readings(cfg, ctx)
+        registry::live_readings(cfg, ctx, gate)
     };
     for (id, lr) in readings {
         match lr {
