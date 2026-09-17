@@ -19,9 +19,31 @@ use llmedometer_providers::registry;
 #[cfg(feature = "tray")]
 mod tray;
 
+#[cfg(target_os = "linux")]
+mod activity;
+/// Non-Linux stub: no socket-level activity source; `active` is always empty.
+#[cfg(not(target_os = "linux"))]
+mod activity {
+    pub const DEFAULT_WINDOW_MS: u64 = 15_000;
+    pub struct Sampler {
+        pub window_ms: u64,
+    }
+    impl Sampler {
+        pub fn new(_targets: Vec<(String, String, u16)>, window_ms: u64) -> Self {
+            Self { window_ms }
+        }
+        pub fn active_ids(&mut self) -> std::collections::BTreeSet<String> {
+            Default::default()
+        }
+    }
+}
 mod doctor;
 mod install;
 mod serve;
+
+/// How often the watch loop samples socket activity between provider fetches.
+/// Cheap (one netlink dump), so it can be far faster than the fetch interval.
+const ACTIVITY_TICK: Duration = Duration::from_secs(2);
 
 #[derive(Parser, Debug)]
 #[command(
@@ -57,9 +79,9 @@ struct Cli {
     json: bool,
 
     /// One-line display: a single at-a-glance row per provider, updated in
-    /// place with a carriage return. For a terminal you keep open. Reads and
-    /// writes the same state file, so waybar / mako / `--serve` stay in sync.
-    /// Combines with `--watch` to keep updating; alone, prints once and exits.
+    /// place with a carriage return. For a terminal you keep open. Writes the
+    /// same state file as the full view. Combines with `--watch` to keep
+    /// updating; alone, prints once and exits.
     #[arg(long, conflicts_with = "tray", conflicts_with = "json")]
     mini: bool,
 
@@ -72,10 +94,16 @@ struct Cli {
     #[arg(short = 'i', long, default_value_t = 30)]
     interval: u64,
 
+    /// "Active" window in seconds: a provider is reported active when a TCP
+    /// socket to one of its endpoints moved data within this long ago
+    /// (Linux; sampled every 2 s in watch mode, written to the state file).
+    #[arg(long, default_value_t = activity::DEFAULT_WINDOW_MS as f64 / 1000.0)]
+    active_window: f64,
+
     /// Path to the shared state file written after every fetch cycle (default
     /// `~/.cache/llmedomed/latest.json`, overridable via `LLMEDOMED_STATE_FILE`).
-    /// waybar / mako / `--serve` / `--jsonl` all read this, so they make no
-    /// API calls of their own.
+    /// `--serve` and any script read this, so they make no API calls of their
+    /// own.
     #[arg(long)]
     state_file: Option<std::path::PathBuf>,
 
@@ -149,6 +177,14 @@ fn main() -> Result<()> {
         let color = !cfg.general.no_color && std::io::IsTerminal::is_terminal(&std::io::stdout());
         let probes = registry::probe(&ctx);
         println!("{}", doctor::render(&probes, color));
+        // Activity signal: which endpoints resolved and whether the socket
+        // dump works on this host, so a silent "never active" is explained.
+        let mut sampler = activity::Sampler::new(
+            registry::activity_targets(&cfg),
+            (cli.active_window.max(0.0) * 1000.0) as u64,
+        );
+        println!();
+        println!("{}", doctor::render_activity(&sampler.peer_ips(), &sampler.active_ids(), color));
         // Exit non-zero when nothing is working, so scripts can detect it.
         let any_working = probes.iter().any(|p| matches!(p.fetch, Some(Ok(_))));
         return if any_working {
@@ -158,6 +194,26 @@ fn main() -> Result<()> {
                 "no providers working — see the report above"
             ))
         };
+    }
+
+    // Resolve the state-file path once (CLI flag > env var > XDG default).
+    // Written after every fetch cycle (and whenever the active set changes)
+    // so lightweight readers (`--serve`, scripts) read one canonical file and
+    // never hit the network themselves.
+    let state_path = cli
+        .state_file
+        .clone()
+        .unwrap_or_else(llmedometer_core::statefile::default_path);
+
+    // Serve mode: a pure read-only dashboard. It never touches providers and
+    // needs no credentials — it renders the shared state file written by
+    // `--watch`. Runs until killed.
+    if cli.serve || cfg.general.serve {
+        let dash = serve::Dashboard {
+            state_file: state_path,
+        };
+        let bind = format!("{}:{}", cli.bind, cli.port.max(1));
+        return serve::serve(&dash, &bind);
     }
 
     let providers = registry::from_config(&cfg);
@@ -170,29 +226,12 @@ fn main() -> Result<()> {
 
     let store = MeterStore::new();
 
-    // Resolve the state-file path once (CLI flag > env var > XDG default).
-    // Written after every fetch cycle so the lightweight display modes (waybar,
-    // mako, `--serve`, `--jsonl`) read one canonical file and never hit the
-    // network themselves.
-    let state_path = cli
-        .state_file
-        .clone()
-        .unwrap_or_else(llmedometer_core::statefile::default_path);
-
-    // Serve mode: a pure read-only dashboard. It never touches providers — it
-    // renders the shared state file (written by `--watch`) and reports which
-    // providers are "active" from the Hermes state DB. Runs until killed.
-    if cli.serve || cfg.general.serve {
-        let dash = serve::Dashboard {
-            state_file: state_path,
-            db_path: serve::default_state_db(),
-            // Same 120 s recency window as M4's waybar hide logic, so "active"
-            // agrees across the bar and the dashboard.
-            hide_after: 120.0,
-        };
-        let bind = format!("{}:{}", cli.bind, cli.port.max(1));
-        return serve::serve(&dash, &bind);
-    }
+    // Socket-level activity sampler: which providers something on this machine
+    // is talking to right now. Harness-agnostic; see `activity.rs`.
+    let mut sampler = activity::Sampler::new(
+        registry::activity_targets(&cfg),
+        (cli.active_window.max(0.0) * 1000.0) as u64,
+    );
 
     if cli.json {
         let mut readings = Vec::new();
@@ -249,7 +288,8 @@ fn main() -> Result<()> {
     // live path so credentials re-resolve every cycle.
     store.clear();
     fetch_into(&providers, &ctx, &store, &mut backoff, auto_detected);
-    write_state(&store, &state_path);
+    let mut active = sampler.active_ids();
+    write_state(&store, &active, sampler.window_ms, &state_path);
     print_view(&store, opts, cli.mini, false);
 
     if cli.once || !cli.watch {
@@ -275,13 +315,29 @@ fn main() -> Result<()> {
                 wait = extra;
             }
         }
-        std::thread::sleep(wait);
+        // Between fetches, keep sampling activity so the state file's
+        // `active` set tracks usage at ~2 s resolution while provider polls
+        // stay slow. Only rewrite the file when the set actually changes.
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            std::thread::sleep(remaining.min(ACTIVITY_TICK));
+            let now_active = sampler.active_ids();
+            if now_active != active {
+                active = now_active;
+                write_state(&store, &active, sampler.window_ms, &state_path);
+            }
+        }
         // Live cycle: re-resolve credentials + fetch, so token refreshes and
         // logins/logouts are picked up every interval.
         live_cycle(&cfg, auto_detected, &ctx, &store, &mut backoff, &mut gate);
-        // Publish the snapshot for the lightweight display modes (waybar,
-        // mako, `--serve`, `--jsonl`) — they read this file, no network.
-        write_state(&store, &state_path);
+        active = sampler.active_ids();
+        // Publish the snapshot for the lightweight readers (`--serve`,
+        // scripts) — they read this file, no network.
+        write_state(&store, &active, sampler.window_ms, &state_path);
         if cli.mini {
             // Update the single line in place (carriage return, no newline).
             print_view(&store, opts, true, true);
@@ -478,12 +534,21 @@ fn term_width() -> usize {
         .unwrap_or(80)
 }
 
-/// Persist the current store to the shared state file. Non-fatal: a failed
-/// write (permissions, full disk) should never crash the meter, so it degrades
-/// to a stderr warning. Readers (waybar/mako/serve/jsonl) will just see the
+/// Persist the current store plus the active set to the shared state file.
+/// Non-fatal: a failed write (permissions, full disk) should never crash the
+/// meter, so it degrades to a stderr warning. Readers will just see the
 /// last-good file.
-fn write_state(store: &MeterStore, path: &std::path::Path) {
-    if let Err(e) = llmedometer_core::statefile::write_atomic(&store.snapshot(), path) {
+fn write_state(
+    store: &MeterStore,
+    active: &std::collections::BTreeSet<String>,
+    window_ms: u64,
+    path: &std::path::Path,
+) {
+    let active: Vec<String> = active.iter().cloned().collect();
+    let window_secs = window_ms as f64 / 1000.0;
+    if let Err(e) =
+        llmedometer_core::statefile::write_atomic(&store.snapshot(), &active, window_secs, path)
+    {
         eprintln!("llmedomed: state file write failed: {e}");
     }
 }

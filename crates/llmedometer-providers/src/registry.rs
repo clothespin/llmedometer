@@ -339,6 +339,37 @@ fn push_live(
     }
 }
 
+/// The `(id, host, port)` endpoints whose traffic counts as *using* a
+/// provider, for the socket-level activity signal. This is the inference
+/// surface a harness talks to — not (only) the usage endpoint we poll — so
+/// it includes the public API hosts alongside the subscription backends.
+/// A configured `base_url` is added too (a proxy or regional endpoint); a
+/// local/LAN one is dropped by the caller.
+pub fn activity_targets(cfg: &Config) -> Vec<(String, String, u16)> {
+    let mut out: Vec<(String, String, u16)> = Vec::new();
+    for p in &cfg.providers {
+        let id = provider_id(p);
+        let (defaults, base): (&[&str], &Option<String>) = match p {
+            ProviderCfg::Anthropic(c) => (&["https://api.anthropic.com"], &c.base_url),
+            ProviderCfg::OpenAi(c) => (
+                &["https://chatgpt.com", "https://api.openai.com"],
+                &c.base_url,
+            ),
+            ProviderCfg::DeepSeek(c) => (&["https://api.deepseek.com"], &c.base_url),
+            ProviderCfg::OpenRouter(c) => (&["https://openrouter.ai"], &c.base_url),
+        };
+        for url in defaults.iter().copied().chain(base.as_deref()) {
+            if let Some((host, port)) = llmedometer_core::active::host_port_of(url) {
+                let entry = (id.clone(), host, port);
+                if !out.contains(&entry) {
+                    out.push(entry);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Stable provider id for a config variant (matches `from_config`).
 fn provider_id(p: &ProviderCfg) -> String {
     match p {
@@ -753,5 +784,30 @@ mod tests {
         assert!(g.blocked("openai", "fp-A"));
         g.clear("openai");
         assert!(!g.blocked("openai", "fp-A"), "cleared after success");
+    }
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use super::*;
+
+    #[test]
+    fn activity_targets_cover_defaults_and_base_url() {
+        let cfg = Config {
+            general: Default::default(),
+            providers: vec![
+                ProviderCfg::Anthropic(AnthropicCfg {
+                    base_url: Some("https://proxy.example:8443/v1".into()),
+                    ..Default::default()
+                }),
+                ProviderCfg::OpenAi(OpenAiCfg::default()),
+            ],
+        };
+        let t = activity_targets(&cfg);
+        assert!(t.contains(&("anthropic".into(), "api.anthropic.com".into(), 443)));
+        assert!(t.contains(&("anthropic".into(), "proxy.example".into(), 8443)));
+        assert!(t.contains(&("openai".into(), "chatgpt.com".into(), 443)));
+        assert!(t.contains(&("openai".into(), "api.openai.com".into(), 443)));
+        assert_eq!(t.len(), 4);
     }
 }

@@ -25,7 +25,9 @@ clap = { version = "4", features = ["derive"] }
 toml = "0.8"
 dirs = "5"
 tiny_http = "0.12"
-rusqlite = { version = "0.31", features = ["bundled"] }
+netlink-sys = "0.9"
+netlink-packet-core = "0.9"
+netlink-packet-sock-diag = { version = "0.5", features = ["rich_nlas"] }
 
 # Internal crates
 llmedometer-core = { path = "crates/llmedometer-core" }

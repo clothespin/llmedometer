@@ -1,14 +1,14 @@
-//! The minimal local web dashboard (`llmedomed --serve`), milestone M5.
+//! The minimal local web dashboard (`llmedomed --serve`).
 //!
 //! A tiny loopback HTTP server, built on [`tiny_http`] (no web framework, no
 //! GUI dependencies), that exposes three routes:
 //!
 //!   * `GET /`           — the dashboard (embedded HTML, self-contained binary)
-//!   * `GET /api/state`  — the current `StateFile` plus the "active" set
+//!   * `GET /api/state`  — the current `StateFile` (includes the `active` set)
 //!   * `GET /healthz`    — liveness probe
 //!   * anything else     — `404`
 //!
-//! Design invariants (see the milestone notes):
+//! Design invariants:
 //!
 //! * **Zero provider API calls.** `--serve` is a pure reader. The watcher
 //!   (`llmedomed --watch`) is the only process that talks to providers and the
@@ -20,16 +20,13 @@
 //! * **Loopback by default.** Binds `127.0.0.1` unless `--bind` says otherwise;
 //!   never LAN-open by default.
 //!
-//! "Active" animation signal: a provider is "active" when a *tracked metered*
-//! endpoint has usage in the Hermes state DB within the recency window — the
-//! same rule M4's waybar hide logic uses. Local / unmapped endpoints never
-//! count. The pure part of that rule lives in `llmedometer_core::active`; this
-//! module only does the (host-specific) DB read.
+//! "Active" animation signal: the watcher samples socket-level activity
+//! (see `crate::activity`) and writes the result into the state file as
+//! `active`; this module just serves it. Nothing here is harness-specific.
 
 use std::io;
 use std::path::PathBuf;
 
-use llmedometer_core::active::ActivityRow;
 use tiny_http::{Header, Request, Response, Server, StatusCode};
 
 /// The embedded dashboard page. Inlined at build time so the binary ships it
@@ -42,86 +39,6 @@ const HTML: &str = include_str!("../web/index.html");
 pub struct Dashboard {
     /// Where the watcher writes its snapshot (`~/.cache/llmedomed/latest.json`).
     pub state_file: PathBuf,
-    /// The Hermes state DB that records per-session usage (recency signal).
-    pub db_path: PathBuf,
-    /// Recency window (seconds) for "active" animation.
-    pub hide_after: f64,
-}
-
-/// Default path of the Hermes state DB; overridable with `LLMEDOMED_STATE_DB`.
-/// Avoids a `dirs` dependency: `HOME` is set for every user process on Linux.
-pub fn default_state_db() -> std::path::PathBuf {
-    if let Ok(p) = std::env::var("LLMEDOMED_STATE_DB") {
-        if !p.is_empty() {
-            return std::path::PathBuf::from(p);
-        }
-    }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    std::path::PathBuf::from(home)
-        .join(".hermes")
-        .join("state.db")
-}
-
-/// Read `session_model_usage` activity rows from the Hermes state DB.
-///
-/// `Ok(rows)` — possibly empty — on success; `Err` when the DB can't be opened,
-/// the table is absent, or a row can't be read. Callers treat `Err` as "no
-/// activity signal" (nothing active) rather than crashing the dashboard: a
-/// missing DB simply means local activity can't be proven.
-///
-/// A `LIMIT` keeps a pathological table from ballooning a per-request read.
-pub fn read_activity(db_path: &std::path::Path) -> Result<Vec<ActivityRow>, String> {
-    let con = rusqlite::Connection::open_with_flags(
-        db_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|e| format!("open db: {e}"))?;
-
-    let mut stmt = con
-        .prepare(
-            "SELECT billing_provider, billing_base_url, last_seen
-             FROM session_model_usage
-             WHERE last_seen IS NOT NULL
-             ORDER BY last_seen DESC
-             LIMIT 2000",
-        )
-        .map_err(|e| format!("prepare: {e}"))?;
-
-    let rows = stmt
-        .query_map([], |r| {
-            Ok(ActivityRow {
-                billing_provider: r.get::<_, Option<String>>(0)?.unwrap_or_default(),
-                billing_base_url: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                last_seen: r.get::<_, Option<f64>>(2)?.unwrap_or(0.0),
-            })
-        })
-        .map_err(|e| format!("query: {e}"))?;
-
-    let mut out = Vec::new();
-    for row in rows {
-        out.push(row.map_err(|e| format!("row: {e}"))?);
-    }
-    Ok(out)
-}
-
-/// The "active" provider ids right now: metered activity within `hide_after`.
-/// A DB read error means "no signal" → empty set (never crash the dashboard).
-pub fn active_ids(dash: &Dashboard) -> Vec<String> {
-    let now = now_epoch();
-    match read_activity(&dash.db_path) {
-        Ok(rows) => llmedometer_core::active::active_ids(&rows, now, dash.hide_after)
-            .into_iter()
-            .map(|s| s.to_string())
-            .collect(),
-        Err(_) => Vec::new(),
-    }
-}
-
-fn now_epoch() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
 }
 
 /// Map a request URL (leading slash, optional `?query`) to a route. Pure and
@@ -144,26 +61,18 @@ fn route(url: &str) -> Route {
     }
 }
 
-/// Build the `/api/state` response: the fresh state file plus the active set.
-/// Returns `503` when the state file is missing or not valid JSON (we never
-/// serve a stale or partial snapshot).
+/// Build the `/api/state` response: the fresh state file, verbatim. Returns
+/// `503` when the state file is missing or not valid JSON (we never serve a
+/// stale or partial snapshot).
 fn api_state(dash: &Dashboard) -> (StatusCode, String) {
     let raw = match std::fs::read_to_string(&dash.state_file) {
         Ok(r) => r,
         Err(_) => return (StatusCode(503), json_err("state file unavailable")),
     };
-    let parsed: serde_json::Value = match serde_json::from_str(&raw) {
-        Ok(v) => v,
-        Err(_) => return (StatusCode(503), json_err("state file corrupt")),
-    };
-
-    let active = active_ids(dash);
-    let out = serde_json::json!({
-        "state": parsed,
-        "active": active,
-        "hide_after": dash.hide_after,
-    });
-    (StatusCode(200), out.to_string())
+    if serde_json::from_str::<serde_json::Value>(&raw).is_err() {
+        return (StatusCode(503), json_err("state file corrupt"));
+    }
+    (StatusCode(200), raw)
 }
 
 fn json_err(msg: &str) -> String {
@@ -241,11 +150,9 @@ mod tests {
         assert_eq!(route("/api/state/extra"), Route::NotFound);
     }
 
-    fn dash(state_file: &std::path::Path, db_path: &std::path::Path) -> Dashboard {
+    fn dash(state_file: &std::path::Path) -> Dashboard {
         Dashboard {
             state_file: state_file.to_path_buf(),
-            db_path: db_path.to_path_buf(),
-            hide_after: 120.0,
         }
     }
 
@@ -292,7 +199,7 @@ mod tests {
     fn healthz_ok() {
         let dir = std::env::temp_dir().join(format!("llmedo_serve_h_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
-        let d = dash(&dir.join("latest.json"), &dir.join("state.db"));
+        let d = dash(&dir.join("latest.json"));
         with_server(d, 1, |base| {
             let r = get(base, "/healthz");
             assert_eq!(r.status(), 200);
@@ -304,7 +211,7 @@ mod tests {
     fn unknown_path_404() {
         let dir = std::env::temp_dir().join(format!("llmedo_serve_404_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
-        let d = dash(&dir.join("latest.json"), &dir.join("state.db"));
+        let d = dash(&dir.join("latest.json"));
         with_server(d, 1, |base| {
             let r = get(base, "/definitely/not/here");
             assert_eq!(r.status(), 404);
@@ -317,7 +224,7 @@ mod tests {
     fn home_serves_html() {
         let dir = std::env::temp_dir().join(format!("llmedo_serve_home_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
-        let d = dash(&dir.join("latest.json"), &dir.join("state.db"));
+        let d = dash(&dir.join("latest.json"));
         with_server(d, 1, |base| {
             let r = get(base, "/");
             assert_eq!(r.status(), 200);
@@ -332,7 +239,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("llmedo_serve_503_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         // latest.json intentionally absent.
-        let d = dash(&dir.join("latest.json"), &dir.join("state.db"));
+        let d = dash(&dir.join("latest.json"));
         with_server(d, 1, |base| {
             let r = get(base, "/api/state");
             assert_eq!(r.status(), 503);
@@ -350,17 +257,17 @@ mod tests {
         std::fs::write(
             &state_path,
             r#"{"generated_at":"2026-09-16T00:00:00Z","providers":[],
-                "headline":null,"degraded":0}"#,
+                "headline":null,"degraded":0,"active":["anthropic"],"active_window_secs":15.0}"#,
         )
         .unwrap();
-        let d = dash(&state_path, &dir.join("state.db")); // state.db absent → active=[]
+        let d = dash(&state_path);
         with_server(d, 1, |base| {
             let r = get(base, "/api/state");
             assert_eq!(r.status(), 200);
             let v: serde_json::Value = r.json().unwrap();
-            assert!(v["state"].is_object());
-            assert_eq!(v["active"].as_array().unwrap().len(), 0);
-            assert_eq!(v["hide_after"].as_f64(), Some(120.0));
+            assert!(v["providers"].is_array());
+            assert_eq!(v["active"][0].as_str(), Some("anthropic"));
+            assert_eq!(v["active_window_secs"].as_f64(), Some(15.0));
         });
     }
 
@@ -370,7 +277,7 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let state_path = dir.join("latest.json");
         std::fs::write(&state_path, "{ this is not json").unwrap();
-        let d = dash(&state_path, &dir.join("state.db"));
+        let d = dash(&state_path);
         with_server(d, 1, |base| {
             let r = get(base, "/api/state");
             assert_eq!(r.status(), 503);

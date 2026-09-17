@@ -246,6 +246,18 @@ A system-tray module using the [`tray`](https://docs.rs/tray) crate (cross-platf
 
 > **⚠ Platform reality (measured on this host):** the `tray` crate's Linux backend is **legacy XEmbed / X11** (`x11rb`, `_NET_SYSTEM_TRAY` / `MANAGER`). On a **Wayland** session whose tray is a **StatusNotifierItem** host (e.g. waybar, which runs an SNI watcher on D-Bus), the icon **will not appear** — verified: the process runs and "attaches" to the X socket without error, but never enters the watcher's `RegisteredStatusNotifierItems` (only libappindicator-based clients, e.g. Steam, do). So on this box the tray feature *builds and runs* but is invisible. To get a real tray icon on Wayland you need a StatusNotifierItem backend (e.g. `tray-icon` with its `gtk`/libappindicator feature) — noted as the next step if the tray is a priority here. On X11 desktops the current `tray` backend works as-is.
 
+### 3. Web dashboard (`llmedomed --serve`) and the "active now" signal
+
+`--serve` is a loopback HTTP dashboard (`http://127.0.0.1:47842/`) that renders the shared state file (`~/.cache/llmedomed/latest.json`, written by `--watch`). It makes no provider calls and needs no credentials.
+
+Each provider card also shows whether that provider is **being used right now**. That signal is **socket-level and harness-agnostic**: every request to a metered provider is a TCP connection from this machine to that provider's endpoint, and the kernel reports per socket how long ago data last moved (`TCP_INFO`). The watcher:
+
+1. resolves each enabled provider's inference hosts (`api.anthropic.com`, `chatgpt.com` + `api.openai.com`, `api.deepseek.com`, `openrouter.ai`, plus any configured `base_url`) every 5 minutes;
+2. every 2 s dumps established TCP sockets via netlink `sock_diag` (unprivileged; its own polling sockets are excluded), and marks a provider active if any socket to one of its endpoints moved data within `--active-window` (default 15 s);
+3. writes the result to the state file as `active: [...]` (plus `active_window_secs`) whenever it changes.
+
+This works for any client — Hermes, Claude Code, Codex, a `curl` loop — with no cooperation from it and no extra provider API calls. Loopback, LAN, link-local, CGNAT and IPv6 ULA endpoints never count, so a `base_url` pointing at a local proxy or a LAN inference box is ignored. Known blind spots: traffic through an HTTP proxy / userspace VPN (the proxy is the peer), harnesses in another network namespace (containers), and CDN edges shared with unrelated sites (possible false positive for Cloudflare-fronted hosts). Linux only; on other platforms `active` is always empty. `llmedomed --doctor` prints the resolved endpoints and whether the dump works on your host.
+
 ---
 
 ## Configuration & credentials
