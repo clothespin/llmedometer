@@ -1,0 +1,399 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>llmedomed</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --card: #161c24;
+    --card-border: #232b36;
+    --text: #e6edf3;
+    --muted: #8b96a5;
+    --track: #2a3340;
+    --active: #4ade80;
+    --warning: #ffc400;
+    --rate: #ff4757;
+    --unknown: #94a3b8;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #f5f7fa;
+      --card: #ffffff;
+      --card-border: #d8dee6;
+      --text: #1a2029;
+      --muted: #5c6675;
+      --track: #dfe4ea;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    min-height: 100vh;
+    padding: 28px 20px 40px;
+  }
+  header {
+    max-width: 920px;
+    margin: 0 auto 22px;
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  header h1 {
+    font-size: 18px;
+    font-weight: 650;
+    letter-spacing: .2px;
+    margin: 0;
+  }
+  #meta {
+    color: var(--muted);
+    font-size: 13px;
+    font-variant-numeric: tabular-nums;
+  }
+  #grid {
+    max-width: 920px;
+    margin: 0 auto;
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+    gap: 14px;
+  }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--card-border);
+    border-radius: 14px;
+    padding: 16px 16px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-height: 132px;
+  }
+  .card .top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .name {
+    font-weight: 600;
+    font-size: 14.5px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .dot {
+    width: 9px; height: 9px;
+    border-radius: 50%;
+    flex: none;
+    background: var(--unknown);
+  }
+  .dot.active { background: var(--active); }
+  .dot.warning { background: var(--warning); }
+  .dot.rate_limited { background: var(--rate); }
+  .dot.unknown { background: var(--unknown); }
+
+  .readout {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .big {
+    font-size: 30px;
+    font-weight: 700;
+    letter-spacing: -.5px;
+    font-variant-numeric: tabular-nums;
+  }
+  .unit { color: var(--muted); font-size: 13px; }
+
+  .bar {
+    position: relative;
+    height: 8px;
+    border-radius: 5px;
+    background: var(--track);
+    overflow: hidden;
+  }
+  .fill {
+    height: 100%;
+    border-radius: 5px;
+    width: 0%;
+    transition: width .8s cubic-bezier(.22,.61,.36,1);
+    background: var(--unknown);
+  }
+  .fill.active { background: var(--active); }
+  .fill.warning { background: var(--warning); }
+  .fill.rate_limited { background: var(--rate); }
+  .fill.unknown { background: var(--unknown); }
+
+  /* Active (metering right now) bar: a subtle traveling shimmer on top of the
+     solid fill. The shimmer only runs when the card has the .is-active class,
+     so idle providers stay completely still. */
+  .is-active .fill::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(
+      100deg,
+      rgba(255,255,255,0) 20%,
+      rgba(255,255,255,.35) 50%,
+      rgba(255,255,255,0) 80%
+    );
+    background-size: 220% 100%;
+    animation: shimmer 2.4s linear infinite;
+  }
+  .is-active .dot {
+    box-shadow: 0 0 0 0 currentColor;
+    animation: ping 2.4s ease-out infinite;
+  }
+  @keyframes shimmer { from { background-position: 120% 0; } to { background-position: -120% 0; } }
+  @keyframes ping {
+    0%   { box-shadow: 0 0 0 0 rgba(74,222,128,.45); }
+    70%  { box-shadow: 0 0 0 6px rgba(74,222,128,0); }
+    100% { box-shadow: 0 0 0 0 rgba(74,222,128,0); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .is-active .fill::after, .is-active .dot { animation: none; }
+    .fill { transition: none; }
+  }
+
+  .foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    color: var(--muted);
+    font-size: 12.5px;
+    margin-top: 2px;
+  }
+  .reset { font-variant-numeric: tabular-nums; }
+  .badge {
+    font-size: 11px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--card-border);
+    color: var(--muted);
+  }
+  .badge.on { color: #052e16; background: var(--active); border-color: transparent; }
+
+  .empty {
+    max-width: 920px;
+    margin: 40px auto 0;
+    text-align: center;
+    color: var(--muted);
+  }
+  .stale {
+    position: fixed;
+    top: 0; left: 0; right: 0;
+    background: #7a1f27;
+    color: #fff;
+    text-align: center;
+    font-size: 13px;
+    padding: 6px 12px;
+    display: none;
+  }
+  body.stale .stale { display: block; }
+</style>
+</head>
+<body>
+  <div class="stale" id="stale">Connection to the meter lost — showing last known values</div>
+  <header>
+    <h1>llmedomed</h1>
+    <div id="meta">…</div>
+  </header>
+  <main id="grid" aria-live="polite"></main>
+  <div class="empty" id="empty" hidden>No providers are authorized on this machine.</div>
+
+<script>
+"use strict";
+const POLL_MS = 5000;
+const grid = document.getElementById("grid");
+const empty = document.getElementById("empty");
+const meta = document.getElementById("meta");
+const staleBar = document.getElementById("stale");
+
+// Map a status string to the CSS class name used on .dot / .fill.
+function statusClass(status) {
+  switch (status) {
+    case "active": return "active";
+    case "warning": return "warning";
+    case "rate_limited": return "rate_limited";
+    default: return "unknown";
+  }
+}
+
+// "3h 12m" / "45m" / "12s" from a remaining-ms count; "" when not in the future.
+function humanDuration(ms) {
+  if (ms <= 0) return "";
+  let s = Math.floor(ms / 1000);
+  const h = Math.floor(s / 3600); s %= 3600;
+  const m = Math.floor(s / 60);   s %= 60;
+  if (h > 0) return h + "h " + m + "m";
+  if (m > 0) return m + "m";
+  return s + "s";
+}
+
+// Local clock time, "03:59".
+function clockTime(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return "";
+  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+// Escape a string for safe insertion into HTML text content. We build the DOM
+// with textContent where possible; this is the fallback for the few attributes.
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, c => (
+    { "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]
+  ));
+}
+
+function fmtNumber(v) {
+  if (v == null || isNaN(v)) return "—";
+  if (Math.abs(v) >= 1000) return v.toLocaleString();
+  if (Number.isInteger(v)) return String(v);
+  return v.toFixed(v < 10 ? 2 : 1);
+}
+
+function makeCard(p, activeSet) {
+  const card = document.createElement("div");
+  card.className = "card";
+  card.dataset.id = p.id;
+
+  const isActive = activeSet.has(p.id);
+  if (isActive) card.classList.add("is-active");
+
+  // Top row: name + status dot.
+  const top = document.createElement("div");
+  top.className = "top";
+  const name = document.createElement("div");
+  name.className = "name";
+  name.textContent = p.name || p.id;
+  name.title = p.name || p.id;
+  const dot = document.createElement("span");
+  dot.className = "dot " + statusClass(p.status);
+  dot.setAttribute("role", "img");
+  dot.setAttribute("aria-label", p.status);
+  top.append(name, dot);
+  card.append(top);
+
+  // Readout: big number + unit.
+  const readout = document.createElement("div");
+  readout.className = "readout";
+  const big = document.createElement("span");
+  big.className = "big";
+  const unit = document.createElement("span");
+  unit.className = "unit";
+
+  let value = 0; // 0..1 fraction for the bar
+  let showBar = true;
+
+  const h = p.headline;
+  if (h && h.kind === "percent") {
+    big.textContent = Math.round(h.value * 100) + "%";
+    unit.textContent = (h.label || "used").trim();
+    value = Math.max(0, Math.min(h.value, 1));
+  } else if (h && h.kind === "balance") {
+    big.textContent = fmtNumber(h.value);
+    unit.textContent = h.symbol + " left";
+    // A balance has no natural 0..1 fraction unless a budget denominator exists;
+    // when one is present, the bar shows how much of it is left.
+    if (h.budget != null && h.budget > 0) {
+      value = Math.max(0, Math.min(h.value / h.budget, 1));
+    } else {
+      showBar = false;
+    }
+  } else {
+    big.textContent = "—";
+    unit.textContent = "no reading";
+    showBar = false;
+  }
+  readout.append(big, unit);
+  card.append(readout);
+
+  // Bar (hidden for balance-only providers without a budget).
+  if (showBar) {
+    const bar = document.createElement("div");
+    bar.className = "bar";
+    bar.setAttribute("role", "progressbar");
+    bar.setAttribute("aria-valuemin", "0");
+    bar.setAttribute("aria-valuemax", "100");
+    bar.setAttribute("aria-valuenow", String(Math.round(value * 100)));
+    const fill = document.createElement("div");
+    fill.className = "fill " + statusClass(p.status);
+    fill.style.width = (value * 100).toFixed(1) + "%";
+    bar.append(fill);
+    card.append(bar);
+  }
+
+  // Footer: reset countdown + active badge.
+  const foot = document.createElement("div");
+  foot.className = "foot";
+  const reset = document.createElement("span");
+  reset.className = "reset";
+  const badge = document.createElement("span");
+  badge.className = "badge" + (isActive ? " on" : "");
+  badge.textContent = isActive ? "active now" : "idle";
+
+  // Compute the reset time from the binding window (or headline) if present.
+  let resetIso = null;
+  if (h && h.kind === "percent" && h.reset_at) resetIso = h.reset_at;
+  if (!resetIso && Array.isArray(p.windows)) {
+    const binding = p.windows.find(w => w.is_binding) || p.windows[0];
+    if (binding && binding.reset_at) resetIso = binding.reset_at;
+  }
+  if (resetIso) {
+    reset.textContent = "resets " + clockTime(resetIso);
+    reset.dataset.resetAt = resetIso;
+  } else {
+    reset.textContent = "";
+  }
+  foot.append(reset, badge);
+  card.append(foot);
+
+  return card;
+}
+
+function render(state, activeSet) {
+  const providers = (state && state.providers) || [];
+  grid.textContent = "";
+  for (const p of providers) grid.append(makeCard(p, activeSet));
+  empty.hidden = providers.length > 0;
+  meta.textContent = state && state.generated_at
+    ? "updated " + new Date(state.generated_at).toLocaleTimeString()
+      + (state.degraded ? " · " + state.degraded + " degraded" : "")
+    : "";
+}
+
+async function tick() {
+  let state, activeSet = new Set();
+  try {
+    const r = await fetch("/api/state", { cache: "no-store" });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const data = await r.json();
+    state = data.state;
+    activeSet = new Set(data.active || []);
+    document.body.classList.remove("stale");
+  } catch (e) {
+    // Keep the last good cards; flag staleness. On first failure the grid is
+    // empty, so show a clear message instead of a silent blank page.
+    document.body.classList.add("stale");
+    if (grid.childElementCount === 0) {
+      meta.textContent = "unreachable";
+    }
+    return;
+  }
+  render(state, activeSet);
+}
+
+tick();
+setInterval(tick, POLL_MS);
+</script>
+</body>
+</html>

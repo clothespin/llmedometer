@@ -8,6 +8,7 @@
 //! See `meter.rs` for the data model, `provider.rs` for the trait, and
 //! `store.rs` for the shared snapshot a polling loop hands to displays.
 
+pub mod active;
 pub mod config;
 pub mod meter;
 pub mod provider;
@@ -16,6 +17,7 @@ pub mod store;
 
 pub use config::{
     AnthropicCfg, Config, DeepSeekCfg, GeneralCfg, OpenAiCfg, OpenRouterCfg, ProviderCfg,
+    DEFAULT_SERVE_PORT,
 };
 pub use meter::{
     BalanceReading, Capabilities, MeterReading, Status, Unit, WindowReading,

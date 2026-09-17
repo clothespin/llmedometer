@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
+use llmedometer_core::config::DEFAULT_SERVE_PORT;
 use llmedometer_core::config::{Config, ProviderCfg};
 use llmedometer_core::provider::{FetchContext, ProviderError};
 use llmedometer_core::store::MeterStore;
@@ -19,6 +20,8 @@ use llmedometer_providers::registry;
 mod tray;
 
 mod doctor;
+mod install;
+mod serve;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -75,28 +78,75 @@ struct Cli {
     /// API calls of their own.
     #[arg(long)]
     state_file: Option<std::path::PathBuf>,
+
+    /// Serve the minimal web dashboard (a loopback HTTP server that renders
+    /// the shared state file; makes no provider API calls itself). Implies a
+    /// continuous process.
+    #[arg(
+        long,
+        conflicts_with = "json",
+        conflicts_with = "once",
+        conflicts_with = "tray",
+        conflicts_with = "doctor"
+    )]
+    serve: bool,
+
+    /// Host the dashboard binds to (default `127.0.0.1`, loopback-only).
+    #[arg(long, default_value = "127.0.0.1")]
+    bind: String,
+
+    /// Port the dashboard listens on (default `47842`).
+    #[arg(long, default_value_t = DEFAULT_SERVE_PORT)]
+    port: u16,
+
+    /// Install a systemd *user* service for the watch daemon, then enable and
+    /// start it (so the meter runs without a hand-written unit file). Writes
+    /// `~/.config/systemd/user/llmedomed.service`, `daemon-reload`s, and runs
+    /// `enable --now`. Independent of provider config: the daemon auto-detects
+    /// its providers at start.
+    #[arg(
+        long,
+        conflicts_with = "once",
+        conflicts_with = "json",
+        conflicts_with = "serve",
+        conflicts_with = "tray",
+        conflicts_with = "doctor"
+    )]
+    install: bool,
+
+    /// Do not start the service after installing it (create + enable only).
+    #[arg(long, requires = "install")]
+    no_start: bool,
+
+    /// Unit file name for `--install` (default `llmedomed.service`).
+    #[arg(long, default_value = "llmedomed.service", requires = "install")]
+    unit_name: String,
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+
+    // Install mode: create + enable + start the systemd user service. This is
+    // independent of provider config (the daemon auto-detects its providers at
+    // start), so it runs before any config/provider resolution and exits here.
+    if cli.install {
+        return install::run(&cli.unit_name, !cli.no_start);
+    }
 
     let (mut cfg, auto_detected) = load_config(cli.config.as_deref(), cli.interval)?;
     if !cli.no_color && std::env::var("NO_COLOR").is_ok() {
         cfg.general.no_color = true;
     }
 
-    let ctx = FetchContext::new(
-        "llmedomed/0.1 (+https://github.com/llmedomed)".to_string(),
-    )
-    .unwrap();
+    let ctx =
+        FetchContext::new("llmedomed/0.1 (+https://github.com/llmedomed)".to_string()).unwrap();
 
     // Doctor mode: probe every known provider end-to-end and report what works,
     // what is detected-but-failing, and what is not detected, then exit.
     // Independent of the configured provider list so an absent provider is
     // explained rather than merely missing.
     if cli.doctor {
-        let color = !cfg.general.no_color
-            && std::io::IsTerminal::is_terminal(&std::io::stdout());
+        let color = !cfg.general.no_color && std::io::IsTerminal::is_terminal(&std::io::stdout());
         let probes = registry::probe(&ctx);
         println!("{}", doctor::render(&probes, color));
         // Exit non-zero when nothing is working, so scripts can detect it.
@@ -104,7 +154,9 @@ fn main() -> Result<()> {
         return if any_working {
             Ok(())
         } else {
-            Err(anyhow::anyhow!("no providers working — see the report above"))
+            Err(anyhow::anyhow!(
+                "no providers working — see the report above"
+            ))
         };
     }
 
@@ -127,6 +179,21 @@ fn main() -> Result<()> {
         .clone()
         .unwrap_or_else(llmedometer_core::statefile::default_path);
 
+    // Serve mode: a pure read-only dashboard. It never touches providers — it
+    // renders the shared state file (written by `--watch`) and reports which
+    // providers are "active" from the Hermes state DB. Runs until killed.
+    if cli.serve || cfg.general.serve {
+        let dash = serve::Dashboard {
+            state_file: state_path,
+            db_path: serve::default_state_db(),
+            // Same 120 s recency window as M4's waybar hide logic, so "active"
+            // agrees across the bar and the dashboard.
+            hide_after: 120.0,
+        };
+        let bind = format!("{}:{}", cli.bind, cli.port.max(1));
+        return serve::serve(&dash, &bind);
+    }
+
     if cli.json {
         let mut readings = Vec::new();
         for np in &providers {
@@ -148,7 +215,13 @@ fn main() -> Result<()> {
         #[cfg(feature = "tray")]
         {
             let mut gate = registry::AuthGate::new();
-            return tray::run(&cfg, auto_detected, &ctx, cfg.general.refresh_secs.max(1), &mut gate);
+            return tray::run(
+                &cfg,
+                auto_detected,
+                &ctx,
+                cfg.general.refresh_secs.max(1),
+                &mut gate,
+            );
         }
         #[cfg(not(feature = "tray"))]
         {
@@ -160,8 +233,7 @@ fn main() -> Result<()> {
     }
 
     let opts = llmedometer_console::RenderOpts {
-        color: !cfg.general.no_color
-            && std::io::IsTerminal::is_terminal(&std::io::stdout()),
+        color: !cfg.general.no_color && std::io::IsTerminal::is_terminal(&std::io::stdout()),
     };
 
     let mut backoff: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
@@ -187,7 +259,10 @@ fn main() -> Result<()> {
     // Watch loop.
     let interval = Duration::from_secs(cfg.general.refresh_secs.max(1));
     if !cli.mini {
-        println!("\n(watching — refresh every {}s; Ctrl-C to quit)\n", interval.as_secs());
+        println!(
+            "\n(watching — refresh every {}s; Ctrl-C to quit)\n",
+            interval.as_secs()
+        );
     }
     loop {
         // Per-provider backoff after a rate-limit (the usage endpoint 429s
@@ -238,26 +313,61 @@ fn live_cycle(
 ) {
     use llmedometer_providers::registry::LiveReading;
 
-    store.clear();
+    // Keep the last good reading for each provider that succeeds this cycle;
+    // providers that are transiently rate-limited (429) keep their previous
+    // reading instead of being blanked out. This is the community-standard
+    // behaviour (claude-usage, ClaudeUsage, m13v): the Anthropic usage
+    // endpoint 429s aggressively and stays 429'd for hours once its token
+    // bucket is exhausted, and the data changes at most every few hours — so
+    // clobbering a good reading with a placeholder on every 429 is exactly
+    // what makes the bar flicker to "—". A genuinely-logged-out provider is
+    // still dropped (its id is absent from `readings` and we `remove` it).
     let readings = if auto {
         registry::live_auto_readings(ctx, gate)
     } else {
         registry::live_readings(cfg, ctx, gate)
     };
+
+    let mut good: std::collections::HashMap<String, llmedometer_core::meter::MeterReading> =
+        std::collections::HashMap::new();
+    let mut seen = std::collections::HashSet::new();
     for (id, lr) in readings {
         match lr {
             LiveReading::Ok(reading) => {
                 backoff.insert(id.clone(), 0);
-                store.insert(&id, reading);
+                good.insert(id.clone(), reading);
+                seen.insert(id);
             }
             LiveReading::Degraded { reading, error } => {
                 if matches!(error, ProviderError::RateLimited(_)) {
+                    // Transient: keep the previous reading if we have one, and
+                    // back off. Only fall back to the degraded placeholder if
+                    // we've never had a good reading for this provider.
                     let n = backoff.get(&id).copied().unwrap_or(0);
                     backoff.insert(id.clone(), (n + 1).min(6));
+                    match store.latest(&id) {
+                        Some(prev) => good.insert(id.clone(), prev),
+                        None => good.insert(id.clone(), reading),
+                    };
+                } else {
+                    // Non-rate-limit failure (auth, network, parse): show the
+                    // degraded placeholder so the user can see it's failing.
+                    good.insert(id.clone(), reading);
                 }
-                store.insert(&id, reading);
+                seen.insert(id);
             }
         }
+    }
+
+    // Drop providers that have disappeared this cycle (logged out / pruned),
+    // then publish the merged snapshot (good + kept-last-good + degraded).
+    for id in store.snapshot().iter().map(|r| r.provider.clone()) {
+        if !seen.contains(&id) {
+            store.remove(&id);
+        }
+    }
+    for (id, reading) in good {
+        store.insert(&id, reading);
     }
 }
 
@@ -385,10 +495,7 @@ fn write_state(store: &MeterStore, path: &std::path::Path) {
 /// `[[providers]]` section. In that case the caller should drop any provider
 /// whose credential fails auth on first fetch (an expired token, a key with
 /// no account, etc.) rather than showing a broken meter.
-fn load_config(
-    path: Option<&std::path::Path>,
-    interval: u64,
-) -> Result<(Config, bool)> {
+fn load_config(path: Option<&std::path::Path>, interval: u64) -> Result<(Config, bool)> {
     let mut cfg = Config {
         general: llmedometer_core::config::GeneralCfg {
             refresh_secs: interval,
@@ -396,6 +503,8 @@ fn load_config(
             tray: false,
             watch: false,
             no_color: false,
+            serve: false,
+            serve_port: llmedometer_core::config::DEFAULT_SERVE_PORT,
         },
         providers: Vec::new(),
     };
@@ -421,5 +530,3 @@ fn load_config(
 
     Ok((cfg, false))
 }
-
-

@@ -24,6 +24,8 @@ reqwest = { version = "0.12", features = ["blocking", "json"] }
 clap = { version = "4", features = ["derive"] }
 toml = "0.8"
 dirs = "5"
+tiny_http = "0.12"
+rusqlite = { version = "0.31", features = ["bundled"] }
 
 # Internal crates
 llmedometer-core = { path = "crates/llmedometer-core" }

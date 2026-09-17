@@ -16,6 +16,10 @@ pub struct GeneralCfg {
     pub watch: bool,
     /// Disable ANSI color (auto-disabled when stdout is not a TTY).
     pub no_color: bool,
+    /// Enable the minimal web dashboard (`llmedomed --serve`).
+    pub serve: bool,
+    /// Port the web dashboard listens on (default 47842).
+    pub serve_port: u16,
 }
 
 impl Default for GeneralCfg {
@@ -26,9 +30,16 @@ impl Default for GeneralCfg {
             tray: false,
             watch: false,
             no_color: false,
+            serve: false,
+            serve_port: DEFAULT_SERVE_PORT,
         }
     }
 }
+
+/// Default dashboard port: a high, unlikely-to-collide number in the
+/// dynamic/private range (49152–65535 is ephemeral; 47842 sits just below it,
+/// away from the common 80/8080/3000/5173 crowd).
+pub const DEFAULT_SERVE_PORT: u16 = 47842;
 
 /// Anthropic (Claude Pro/Max subscription) configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]

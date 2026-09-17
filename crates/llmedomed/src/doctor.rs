@@ -62,21 +62,33 @@ pub fn render(probes: &[Probe], color: bool) -> String {
     out.push_str(&style(color, "bold", "llmedomed doctor\n\n"));
 
     if !working.is_empty() {
-        out.push_str(&style(color, "green", &format!("WORKING ({})\n", working.len())));
+        out.push_str(&style(
+            color,
+            "green",
+            &format!("WORKING ({})\n", working.len()),
+        ));
         for p in &working {
             out.push_str(&working_line(p, color));
         }
         out.push('\n');
     }
     if !failing.is_empty() {
-        out.push_str(&style(color, "yellow", &format!("DETECTED BUT FAILING ({})\n", failing.len())));
+        out.push_str(&style(
+            color,
+            "yellow",
+            &format!("DETECTED BUT FAILING ({})\n", failing.len()),
+        ));
         for p in &failing {
             out.push_str(&failing_line(p, color));
         }
         out.push('\n');
     }
     if !missing.is_empty() {
-        out.push_str(&style(color, "dim", &format!("NOT DETECTED ({})\n", missing.len())));
+        out.push_str(&style(
+            color,
+            "dim",
+            &format!("NOT DETECTED ({})\n", missing.len()),
+        ));
         for p in &missing {
             out.push_str(&missing_line(p, color));
         }
@@ -84,7 +96,11 @@ pub fn render(probes: &[Probe], color: bool) -> String {
     }
 
     if working.is_empty() && failing.is_empty() {
-        out.push_str(&style(color, "red", "no providers could be reached — see the fix hints above\n"));
+        out.push_str(&style(
+            color,
+            "red",
+            "no providers could be reached — see the fix hints above\n",
+        ));
     }
 
     out.pop(); // trailing newline
@@ -100,7 +116,10 @@ fn working_line(p: &Probe, color: bool) -> String {
     let (scolor, slabel) = status_label(reading.status);
     let data = data_summary(reading);
     let mut s = format!("  {}\n", p.display_name);
-    s.push_str(&format!("    {}\n", style(color, scolor, &format!("status: {slabel}"))));
+    s.push_str(&format!(
+        "    {}\n",
+        style(color, scolor, &format!("status: {slabel}"))
+    ));
     if !data.is_empty() {
         s.push_str(&format!("    {}\n", style(color, "dim", &data)));
     }
@@ -121,7 +140,10 @@ fn failing_line(p: &Probe, color: bool) -> String {
         style(color, "red", &format!("fetch failed: {detail}"))
     ));
     if let Some(hint) = fix_hint(p, err) {
-        s.push_str(&format!("    {}\n", style(color, "yellow", &format!("fix: {hint}"))));
+        s.push_str(&format!(
+            "    {}\n",
+            style(color, "yellow", &format!("fix: {hint}"))
+        ));
     }
     s
 }
@@ -140,7 +162,10 @@ fn missing_line(p: &Probe, color: bool) -> String {
         style(color, "dim", &format!("no credential: {reason}"))
     ));
     if let Some(hint) = detect_hint(p) {
-        s.push_str(&format!("\n    {}\n", style(color, "yellow", &format!("fix: {hint}"))));
+        s.push_str(&format!(
+            "\n    {}\n",
+            style(color, "yellow", &format!("fix: {hint}"))
+        ));
     }
     s
 }
@@ -185,7 +210,10 @@ fn data_summary(r: &llmedometer_core::meter::MeterReading) -> String {
         parts.push(format!("{} {}%{}", w.label, pct, reset));
     }
     if let Some(b) = &r.balance {
-        let budget = b.budget.map(|bud| format!(" (of ${bud:.2} budget)")).unwrap_or_default();
+        let budget = b
+            .budget
+            .map(|bud| format!(" (of ${bud:.2} budget)"))
+            .unwrap_or_default();
         parts.push(format!("balance ${:.2}{}", b.total, budget));
     }
     if let Some(n) = r.notes.first() {
