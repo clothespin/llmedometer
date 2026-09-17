@@ -222,6 +222,44 @@ fn data_summary(r: &llmedometer_core::meter::MeterReading) -> String {
     parts.join("  ·  ")
 }
 
+/// Render the activity-signal section: resolved provider endpoints (grouped
+/// by provider) and which are active right now.
+pub fn render_activity(
+    peers: &[(String, std::net::IpAddr, u16)],
+    active: &std::collections::BTreeSet<String>,
+    color: bool,
+) -> String {
+    let mut out = String::new();
+    out.push_str(&style(color, "bold", "ACTIVITY SIGNAL (socket-level)\n"));
+    if peers.is_empty() {
+        out.push_str(&style(
+            color,
+            "dim",
+            "  no provider endpoints resolved (offline, or only local endpoints configured)",
+        ));
+        return out;
+    }
+    let mut ids: Vec<&str> = peers.iter().map(|(id, _, _)| id.as_str()).collect();
+    ids.sort();
+    ids.dedup();
+    for id in ids {
+        let addrs: Vec<String> = peers
+            .iter()
+            .filter(|(pid, _, _)| pid == id)
+            .map(|(_, ip, port)| format!("{ip}:{port}"))
+            .collect();
+        let mark = if active.contains(id) {
+            style(color, "green", "active now")
+        } else {
+            style(color, "dim", "idle")
+        };
+        out.push_str(&format!("  {id:<12}{mark}\n"));
+        out.push_str(&style(color, "dim", &format!("    {}\n", addrs.join(", "))));
+    }
+    out.pop();
+    out
+}
+
 fn status_label(s: Status) -> (&'static str, &'static str) {
     match s {
         Status::Active => ("green", "active"),

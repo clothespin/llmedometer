@@ -8,9 +8,8 @@
 //!   4. Reports enabled/active state and the management commands.
 //!
 //! It installs the **watch daemon** (`--watch`), the one process that owns the
-//! shared state file (`latest.json`). The lightweight display modes (waybar,
-//! mako, `--serve`, `--jsonl`) are pure readers of that file and do not need
-//! their own units to be useful. The unit points at the *running* binary
+//! shared state file (`latest.json`). Lightweight readers (`--serve`, scripts)
+//! consume that file and do not need their own units to be useful. The unit points at the *running* binary
 //! (`current_exe()`), so `--install` is correct no matter where it was built
 //! or invoked from.
 //!

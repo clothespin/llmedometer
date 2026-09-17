@@ -1,8 +1,8 @@
 //! The shared state file — the canonical, on-disk snapshot every lightweight
-//! display mode reads from (waybar, mako alerts, `--serve` dashboard, `--jsonl`
-//! tail). The watch loop writes it once per fetch cycle; readers are pure
-//! consumers and make zero API calls of their own, so a bar that refreshes
-//! every few seconds never hammers a provider.
+//! reader consumes (the `--serve` dashboard, status-bar scripts). The watch
+//! loop writes it once per fetch cycle and whenever the socket-activity set
+//! changes; readers are pure consumers and make zero API calls of their own,
+//! so a bar that refreshes every few seconds never hammers a provider.
 //!
 //! Written atomically (temp file in the same dir + rename) so a reader that
 //! happens to open it mid-write always sees either the old file or the new
@@ -21,7 +21,7 @@ use crate::meter::{BalanceReading, MeterReading, Status, WindowReading};
 /// One provider in the on-disk snapshot.
 #[derive(Debug, Clone, Serialize)]
 pub struct StateProvider {
-    /// Stable provider id (`anthropic`, `open_ai`, ...).
+    /// Stable provider id (`anthropic`, `openai`, `deepseek`, `openrouter`).
     pub id: String,
     /// Human name (`Anthropic (Claude Max)`).
     pub name: String,
@@ -90,6 +90,12 @@ pub struct StateFile {
     pub headline: Option<String>,
     /// Count of providers whose latest reading is `unknown` (fetch failed).
     pub degraded: usize,
+    /// Provider ids with socket-level activity inside `active_window_secs`
+    /// of `generated_at` — something on this machine was talking to that
+    /// provider's endpoint just now (see `crate::active`). Sorted.
+    pub active: Vec<String>,
+    /// The recency window (seconds) behind `active`.
+    pub active_window_secs: f64,
 }
 
 /// Map a `Status` onto the string form stored in the state file.
@@ -103,7 +109,7 @@ pub fn status_str(s: Status) -> &'static str {
 }
 
 /// Build a `StateFile` from the latest readings. Pure — no I/O.
-pub fn build(readings: &[MeterReading]) -> StateFile {
+pub fn build(readings: &[MeterReading], active: &[String], active_window_secs: f64) -> StateFile {
     let mut providers: Vec<StateProvider> = readings
         .iter()
         .map(|r| StateProvider {
@@ -128,10 +134,7 @@ pub fn build(readings: &[MeterReading]) -> StateFile {
         .collect();
     providers.sort_by(|a, b| a.id.cmp(&b.id));
 
-    let degraded = providers
-        .iter()
-        .filter(|p| p.status == "unknown")
-        .count();
+    let degraded = providers.iter().filter(|p| p.status == "unknown").count();
 
     // Top-level headline: the worst status first (unknown > rate_limited >
     // warning > active), tie-broken by highest headline value.
@@ -146,17 +149,21 @@ pub fn build(readings: &[MeterReading]) -> StateFile {
         .max_by(|a, b| {
             let (ra, rb) = (rank(a.status), rank(b.status));
             rb.cmp(&ra)
-                .then_with(|| {
-                    a.headline_value().total_cmp(&b.headline_value())
-                })
+                .then_with(|| a.headline_value().total_cmp(&b.headline_value()))
         })
         .map(|p| p.id.clone());
+
+    let mut active: Vec<String> = active.to_vec();
+    active.sort();
+    active.dedup();
 
     StateFile {
         generated_at: chrono::Utc::now().to_rfc3339(),
         providers,
         headline,
         degraded,
+        active,
+        active_window_secs,
     }
 }
 
@@ -214,8 +221,13 @@ pub fn default_path() -> PathBuf {
 /// (creating parent dirs). Atomic = write to a temp file in the same
 /// directory, then rename over the target, so readers never see a partial
 /// file.
-pub fn write_atomic(readings: &[MeterReading], path: &std::path::Path) -> anyhow::Result<()> {
-    let state = build(readings);
+pub fn write_atomic(
+    readings: &[MeterReading],
+    active: &[String],
+    active_window_secs: f64,
+    path: &std::path::Path,
+) -> anyhow::Result<()> {
+    let state = build(readings, active, active_window_secs);
     let json = serde_json::to_string_pretty(&state)?;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -258,10 +270,12 @@ mod tests {
 
     #[test]
     fn build_picks_binding_window_as_headline() {
-        let s = build(&[reading("anthropic", Status::Active)]);
+        let s = build(&[reading("anthropic", Status::Active)], &[], 15.0);
         assert_eq!(s.providers.len(), 1);
         match s.providers[0].headline.as_ref().unwrap() {
-            Headline::Percent { value, is_binding, .. } => {
+            Headline::Percent {
+                value, is_binding, ..
+            } => {
                 assert!((value - 0.29).abs() < 1e-9);
                 assert!(*is_binding);
             }
@@ -273,13 +287,17 @@ mod tests {
 
     #[test]
     fn degraded_counts_unknown() {
-        let s = build(&[
-            reading("anthropic", Status::Active),
-            reading("open_ai", Status::Unknown),
-        ]);
+        let s = build(
+            &[
+                reading("anthropic", Status::Active),
+                reading("openai", Status::Unknown),
+            ],
+            &[],
+            15.0,
+        );
         assert_eq!(s.degraded, 1);
         // Unknown outranks active for the top-level headline.
-        assert_eq!(s.headline.as_deref(), Some("open_ai"));
+        assert_eq!(s.headline.as_deref(), Some("openai"));
     }
 
     #[test]
@@ -293,9 +311,14 @@ mod tests {
             symbol: "USD".into(),
             budget: None,
         });
-        let s = build(&[r]);
+        let s = build(&[r], &[], 15.0);
         match s.providers[0].headline.as_ref().unwrap() {
-            Headline::Balance { value, symbol, status, .. } => {
+            Headline::Balance {
+                value,
+                symbol,
+                status,
+                ..
+            } => {
                 assert!((value - 0.0).abs() < 1e-9);
                 assert_eq!(symbol, "USD");
                 assert_eq!(status, &"rate_limited");
@@ -305,15 +328,35 @@ mod tests {
     }
 
     #[test]
+    fn active_is_sorted_and_deduped() {
+        let s = build(
+            &[],
+            &["openrouter".into(), "anthropic".into(), "openrouter".into()],
+            15.0,
+        );
+        assert_eq!(s.active, vec!["anthropic", "openrouter"]);
+        assert!((s.active_window_secs - 15.0).abs() < 1e-9);
+    }
+
+    #[test]
     fn write_atomic_roundtrips() {
-        let dir = std::env::temp_dir().join(format!("llmedo_statefile_test_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("llmedo_statefile_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("latest.json");
-        write_atomic(&[reading("anthropic", Status::Active)], &path).unwrap();
+        write_atomic(
+            &[reading("anthropic", Status::Active)],
+            &["anthropic".to_string()],
+            15.0,
+            &path,
+        )
+        .unwrap();
         let raw = std::fs::read_to_string(&path).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(parsed["providers"].as_array().unwrap().len(), 1);
         assert!(parsed["generated_at"].as_str().is_some());
+        assert_eq!(parsed["active"][0].as_str(), Some("anthropic"));
+        assert_eq!(parsed["active_window_secs"].as_f64(), Some(15.0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

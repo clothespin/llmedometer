@@ -1,81 +1,152 @@
-//! "Active" detection: which providers have recent *metered* usage.
+//! "Active" detection: which providers are being used *right now*.
 //!
-//! The web dashboard (M5, `llmedomed --serve`) animates the bars of providers
-//! that are "active" right now. "Active" here means the same thing as the
-//! waybar hide/show rule from M4: a **tracked metered** endpoint has logged
-//! usage within a recent window. Local / unmapped endpoints — `local-router`,
-//! `lmstudio`, `custom`, `127.0.0.1` origins, or an empty provider — never
-//! count, so a purely-local session reads as "nothing active."
+//! The signal is the transport layer, not any particular agent harness. Every
+//! request to a metered provider is a TCP connection from this machine to that
+//! provider's endpoint, and the kernel reports, per socket, how long ago data
+//! last moved (`TCP_INFO.tcpi_last_data_sent` / `tcpi_last_data_recv`). A
+//! provider is "active" when at least one socket to one of its resolved
+//! endpoints has moved data within the window. This works for any harness —
+//! Hermes, Claude Code, Codex, a `curl` loop in bash — with no cooperation
+//! from it and no extra provider API calls.
 //!
-//! This module is **pure** logic over a flat list of activity rows. It makes
-//! no I/O and no network calls: the caller (`llmedomed --serve`) reads the
-//! rows from the Hermes state DB (`~/.hermes/state.db`, table
-//! `session_model_usage`) and hands them in. Keeping the rule pure keeps it
-//! unit-testable headless and shares one definition of "active" with the
-//! dashboard.
+//! This module is the **pure** half: URL → host/port, "is this a local
+//! endpoint?" (local and LAN endpoints never count as metered activity), and
+//! the join between resolved peers and observed sockets. It does no I/O. The
+//! host-specific half (DNS resolution, the netlink `sock_diag` dump, excluding
+//! our own sockets) lives in the `llmedomed` binary.
 //!
-//! The provider ids returned match the dashboard's `StateProvider.id` values
-//! (`anthropic`, `openai`, `deepseek`, `openrouter`) — the same stable ids the
-//! watcher writes into `latest.json`.
+//! Known blind spots, by design: traffic via an HTTP proxy or userspace VPN
+//! shows the proxy as the peer; a harness in another network namespace
+//! (container) is invisible; a CDN edge shared with an unrelated site can
+//! produce a false positive. None of these is worse than not having a signal.
 
-/// A single activity row, as read from `session_model_usage`.
-#[derive(Debug, Clone)]
-pub struct ActivityRow {
-    /// `billing_provider` column (may be empty).
-    pub billing_provider: String,
-    /// `billing_base_url` column (may be empty).
-    pub billing_base_url: String,
-    /// `last_seen` column: Unix epoch seconds (float).
-    pub last_seen: f64,
+use std::collections::BTreeSet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+/// A resolved provider endpoint: sockets whose peer is `ip:port` count as
+/// activity for provider `id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerEntry {
+    pub ip: IpAddr,
+    pub port: u16,
+    pub id: String,
 }
 
-/// Map a `(billing_provider, base_url)` pair to the dashboard's stable
-/// provider id, or `None` when it is a local / unmapped endpoint that must not
-/// count as metered activity. This is the single source of truth for both the
-/// "is this metered?" question and the id the dashboard keys on.
-///
-/// Mirrors M4's `_map_provider`: a row is metered when the provider name is a
-/// known billing provider *or* the base URL names a known metered host.
-pub fn provider_id_for(billing_provider: &str, billing_base_url: &str) -> Option<&'static str> {
-    let bp = billing_provider.trim().to_ascii_lowercase();
-    let bu = billing_base_url.to_ascii_lowercase();
-    if bp == "anthropic" || bu.contains("anthropic.com") {
-        return Some("anthropic");
+/// One observed TCP socket: its peer and how long ago data last moved on it
+/// (the smaller of last-sent / last-received, in milliseconds).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SocketObs {
+    pub peer: IpAddr,
+    pub peer_port: u16,
+    pub idle_ms: u64,
+}
+
+/// Extract `(host, port)` from an `http(s)://` URL without a URL crate. The
+/// port defaults by scheme (`https` → 443, `http` → 80). IPv6 literals in
+/// brackets are supported. Returns `None` for anything that is not an
+/// absolute http(s) URL with a non-empty host.
+pub fn host_port_of(url: &str) -> Option<(String, u16)> {
+    let url = url.trim();
+    let (scheme, rest) = url.split_once("://")?;
+    let default_port = match scheme.to_ascii_lowercase().as_str() {
+        "https" => 443,
+        "http" => 80,
+        _ => return None,
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    if authority.is_empty() {
+        return None;
     }
-    if bp == "openai"
-        || bp == "openai-codex"
-        || bu.contains("chatgpt.com")
-        || bu.contains("openai.com")
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        // [v6]:port or [v6]
+        let (h, after) = rest.split_once(']')?;
+        let p = match after.strip_prefix(':') {
+            Some(p) if !p.is_empty() => p.parse().ok()?,
+            Some(_) => return None,
+            None => default_port,
+        };
+        (h.to_string(), p)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        if p.is_empty() {
+            return None;
+        }
+        (h.to_string(), p.parse().ok()?)
+    } else {
+        (authority.to_string(), default_port)
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((host.to_ascii_lowercase(), port))
+}
+
+/// Collapse an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) to its IPv4 form so
+/// a dual-stack socket dump matches a v4 resolution.
+pub fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => ip,
+        },
+        v4 => v4,
+    }
+}
+
+/// `true` for addresses that can never be a metered provider: loopback,
+/// unspecified, RFC 1918 private, link-local, CGNAT (100.64/10), IPv6 ULA
+/// (fc00::/7) and IPv6 link-local. A `base_url` pointing at a local proxy or a
+/// LAN inference box resolves here and is dropped from the peer table.
+pub fn is_local_ip(ip: &IpAddr) -> bool {
+    match normalize_ip(*ip) {
+        IpAddr::V4(v4) => is_local_v4(&v4),
+        IpAddr::V6(v6) => is_local_v6(&v6),
+    }
+}
+
+fn is_local_v4(ip: &Ipv4Addr) -> bool {
+    let o = ip.octets();
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || (o[0] == 100 && (o[1] & 0xc0) == 64) // 100.64.0.0/10 (CGNAT)
+}
+
+fn is_local_v6(ip: &Ipv6Addr) -> bool {
+    let s = ip.segments();
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || (s[0] & 0xfe00) == 0xfc00 // fc00::/7 unique local
+        || (s[0] & 0xffc0) == 0xfe80 // fe80::/10 link local
+}
+
+/// `true` when a hostname is obviously local without resolving it.
+pub fn is_local_host(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if h == "localhost" || h.ends_with(".localhost") || h.ends_with(".local") || h.ends_with(".lan")
     {
-        return Some("openai");
+        return true;
     }
-    if bp == "deepseek" || bu.contains("deepseek.com") {
-        return Some("deepseek");
+    match h.parse::<IpAddr>() {
+        Ok(ip) => is_local_ip(&ip),
+        Err(_) => false,
     }
-    if bp == "openrouter" || bu.contains("openrouter.ai") {
-        return Some("openrouter");
-    }
-    None
 }
 
-/// `true` when the pair refers to a tracked metered endpoint (i.e.
-/// `provider_id_for` resolves to some id).
-pub fn is_metered(billing_provider: &str, billing_base_url: &str) -> bool {
-    provider_id_for(billing_provider, billing_base_url).is_some()
-}
-
-/// Which provider ids are "active": metered activity within `hide_after`
-/// seconds of `now`. Pure — no I/O. Returns a sorted, de-duplicated set.
-///
-/// `hide_after` defaults are the caller's concern; the dashboard uses the same
-/// 120 s window as M4 so "active in the bar" and "active in the dashboard"
-/// agree.
-pub fn active_ids(rows: &[ActivityRow], now: f64, hide_after: f64) -> std::collections::BTreeSet<&'static str> {
-    let mut out = std::collections::BTreeSet::new();
-    for r in rows {
-        if let Some(id) = provider_id_for(&r.billing_provider, &r.billing_base_url) {
-            if (now - r.last_seen) <= hide_after {
-                out.insert(id);
+/// Which provider ids are active: some socket to one of the provider's peers
+/// moved data within `window_ms`. Pure — no I/O. Sorted and de-duplicated.
+pub fn active_ids(peers: &[PeerEntry], sockets: &[SocketObs], window_ms: u64) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for s in sockets {
+        if s.idle_ms > window_ms {
+            continue;
+        }
+        let peer = normalize_ip(s.peer);
+        for p in peers {
+            if p.port == s.peer_port && normalize_ip(p.ip) == peer {
+                out.insert(p.id.clone());
             }
         }
     }
@@ -86,61 +157,173 @@ pub fn active_ids(rows: &[ActivityRow], now: f64, hide_after: f64) -> std::colle
 mod tests {
     use super::*;
 
-    fn row(bp: &str, bu: &str, last_seen: f64) -> ActivityRow {
-        ActivityRow {
-            billing_provider: bp.into(),
-            billing_base_url: bu.into(),
-            last_seen,
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn host_port_parses_common_shapes() {
+        assert_eq!(
+            host_port_of("https://api.anthropic.com"),
+            Some(("api.anthropic.com".into(), 443))
+        );
+        assert_eq!(
+            host_port_of("https://api.anthropic.com/"),
+            Some(("api.anthropic.com".into(), 443))
+        );
+        assert_eq!(
+            host_port_of("http://Chatgpt.com/backend-api/x?y=1"),
+            Some(("chatgpt.com".into(), 80))
+        );
+        assert_eq!(
+            host_port_of("https://openrouter.ai:8443/api/v1"),
+            Some(("openrouter.ai".into(), 8443))
+        );
+        assert_eq!(
+            host_port_of("http://user:pw@host.example:81/"),
+            Some(("host.example".into(), 81))
+        );
+        assert_eq!(
+            host_port_of("http://[::1]:8080/v1"),
+            Some(("::1".into(), 8080))
+        );
+        assert_eq!(
+            host_port_of("http://[2001:db8::1]/v1"),
+            Some(("2001:db8::1".into(), 80))
+        );
+    }
+
+    #[test]
+    fn host_port_rejects_junk() {
+        assert_eq!(host_port_of("api.anthropic.com"), None);
+        assert_eq!(host_port_of("ftp://x"), None);
+        assert_eq!(host_port_of("https://"), None);
+        assert_eq!(host_port_of("https://host:"), None);
+        assert_eq!(host_port_of("https://host:notaport/"), None);
+    }
+
+    #[test]
+    fn local_ips_are_local() {
+        for s in [
+            "127.0.0.1",
+            "127.8.8.8",
+            "0.0.0.0",
+            "10.1.2.3",
+            "172.16.0.9",
+            "172.31.255.1",
+            "192.168.1.5",
+            "169.254.1.1",
+            "100.64.0.1",
+            "100.127.255.254",
+            "::1",
+            "::",
+            "fc00::1",
+            "fd12::1",
+            "fe80::1",
+            "::ffff:192.168.0.1",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(is_local_ip(&ip(s)), "{s} should be local");
         }
     }
 
     #[test]
-    fn maps_metered_providers_to_ids() {
-        assert_eq!(provider_id_for("anthropic", "https://api.anthropic.com"), Some("anthropic"));
-        assert_eq!(provider_id_for("openai", "https://chatgpt.com/backend-api/codex/"), Some("openai"));
-        assert_eq!(provider_id_for("openai-codex", "https://chatgpt.com/backend-api/codex"), Some("openai"));
-        assert_eq!(provider_id_for("deepseek", "https://api.deepseek.com/v1/"), Some("deepseek"));
-        assert_eq!(provider_id_for("openrouter", "https://openrouter.ai/api/v1/"), Some("openrouter"));
+    fn public_ips_are_not_local() {
+        for s in [
+            "160.79.104.10",
+            "172.32.0.1",
+            "100.128.0.1",
+            "8.8.8.8",
+            "2606:4700::1",
+            "::ffff:8.8.8.8",
+        ] {
+            assert!(!is_local_ip(&ip(s)), "{s} should be public");
+        }
     }
 
     #[test]
-    fn excludes_local_and_unmapped() {
-        assert_eq!(provider_id_for("custom", "http://127.0.0.1:8080/v1"), None);
-        assert_eq!(provider_id_for("local-router", "http://127.0.0.1:8080/v1"), None);
-        assert_eq!(provider_id_for("lmstudio", "http://127.0.0.1:1234/v1"), None);
-        assert_eq!(provider_id_for("", ""), None);
+    fn local_hosts_by_name() {
+        assert!(is_local_host("localhost"));
+        assert!(is_local_host("LOCALHOST."));
+        assert!(is_local_host("box.local"));
+        assert!(is_local_host("nas.lan"));
+        assert!(is_local_host("127.0.0.1"));
+        assert!(is_local_host("[fd00::1]".trim_matches(['[', ']'])));
+        assert!(!is_local_host("api.anthropic.com"));
+        assert!(!is_local_host("160.79.104.10"));
+    }
+
+    fn peers() -> Vec<PeerEntry> {
+        vec![
+            PeerEntry {
+                ip: ip("160.79.104.10"),
+                port: 443,
+                id: "anthropic".into(),
+            },
+            PeerEntry {
+                ip: ip("104.18.32.47"),
+                port: 443,
+                id: "openrouter".into(),
+            },
+            PeerEntry {
+                ip: ip("2606:4700::1"),
+                port: 443,
+                id: "openrouter".into(),
+            },
+        ]
+    }
+
+    fn obs(peer: &str, port: u16, idle_ms: u64) -> SocketObs {
+        SocketObs {
+            peer: ip(peer),
+            peer_port: port,
+            idle_ms,
+        }
     }
 
     #[test]
-    fn is_metered_follows_id() {
-        assert!(is_metered("deepseek", "https://api.deepseek.com/v1"));
-        assert!(!is_metered("custom", "http://127.0.0.1:8080/v1"));
-    }
-
-    #[test]
-    fn active_only_within_window() {
-        let now = 1_000_000.0;
-        let rows = vec![
-            row("anthropic", "https://api.anthropic.com", now - 5.0),   // fresh
-            row("deepseek", "https://api.deepseek.com/v1", now - 500.0), // stale
-            row("custom", "http://127.0.0.1:8080/v1", now - 1.0),         // local: never
+    fn active_within_window_only() {
+        let socks = vec![
+            obs("160.79.104.10", 443, 4_500), // fresh → anthropic
+            obs("104.18.32.47", 443, 90_000), // stale
+            obs("8.8.8.8", 443, 1),           // not a provider
         ];
-        let active = active_ids(&rows, now, 120.0);
-        assert!(active.contains(&"anthropic"));
-        assert!(!active.contains(&"deepseek"));
-        assert_eq!(active.len(), 1);
+        let a = active_ids(&peers(), &socks, 30_000);
+        assert_eq!(a.iter().cloned().collect::<Vec<_>>(), vec!["anthropic"]);
+    }
+
+    #[test]
+    fn port_must_match() {
+        let socks = vec![obs("160.79.104.10", 8443, 1)];
+        assert!(active_ids(&peers(), &socks, 30_000).is_empty());
+    }
+
+    #[test]
+    fn v4_mapped_v6_matches_v4_peer() {
+        let socks = vec![obs("::ffff:160.79.104.10", 443, 10)];
+        let a = active_ids(&peers(), &socks, 30_000);
+        assert!(a.contains("anthropic"));
     }
 
     #[test]
     fn de_dups_and_sorts() {
-        let now = 1_000_000.0;
-        let rows = vec![
-            row("anthropic", "https://api.anthropic.com", now - 1.0),
-            row("anthropic", "https://api.anthropic.com", now - 2.0),
-            row("openrouter", "https://openrouter.ai/api/v1/", now - 3.0),
+        let socks = vec![
+            obs("2606:4700::1", 443, 1),
+            obs("104.18.32.47", 443, 2),
+            obs("160.79.104.10", 443, 3),
         ];
-        let active = active_ids(&rows, now, 120.0);
-        let v: Vec<&str> = active.iter().map(|s| *s).collect();
-        assert_eq!(v, vec!["anthropic", "openrouter"]);
+        let a = active_ids(&peers(), &socks, 30_000);
+        assert_eq!(
+            a.iter().cloned().collect::<Vec<_>>(),
+            vec!["anthropic", "openrouter"]
+        );
+    }
+
+    #[test]
+    fn boundary_is_inclusive() {
+        let socks = vec![obs("160.79.104.10", 443, 30_000)];
+        assert!(!active_ids(&peers(), &socks, 30_000).is_empty());
+        let socks = vec![obs("160.79.104.10", 443, 30_001)];
+        assert!(active_ids(&peers(), &socks, 30_000).is_empty());
     }
 }
