@@ -1,356 +1,231 @@
 # llmedometer
 
-> A small, fast meter for your subscription LLM providers: how much capacity you've **used**, how much is **left**, and when it **resets** — at a glance, on the console or in your system tray.
+At-a-glance usage meter for subscription and prepaid LLM providers: how much of each rolling window you've used, how much balance is left, when it resets, and whether anything on this machine is talking to the provider **right now**. Console, one-line mini view, system-tray gauge, and a loopback web dashboard — all fed by one small daemon.
 
-llmedometer is a Rust library plus thin CLI/TUI and system-tray front-ends that answers one question about every provider you configure: *where am I against my limit right now?* It fetches live usage data from each provider's backend, normalizes it into a common "meter" model, and renders it through pluggable display modules.
+Providers: **Anthropic** (Claude Pro/Max), **OpenAI** (ChatGPT Plus/Pro via the Codex CLI login), **DeepSeek** (prepaid balance), **OpenRouter** (credits / per-key limit).
 
-> **Status: MVP implemented.** The Anthropic console meter (one-shot + 30s watch) is built, tested, and verified against the live endpoint; the tray gauge math is built and unit-tested (see the platform note in the tray section). OpenAI (ChatGPT WHAM), DeepSeek (balance), and OpenRouter (credit limit / balance) providers are implemented and unit-tested. Provider data surfaces were researched as of September 2026 and are marked with `~` where the provider's exposure is undocumented, reverse-engineered, or likely to change. Treat every endpoint and header below as a *design input to verify*, not a promise.
+```
+$ llmedomed
+Anthropic (Claude Max)
+  5-hour session    #.......................   6%  resets 4h 27m
+  7-day week        ############............  48%  resets 2d 19h *
+  7-day week (scoped)#######.................  28%  resets 2d 19h
+  note     extra-usage credits: disabled (out_of_credits)
+  status   active
+```
 
----
+## Why
 
-## Why this exists
+Subscription plans meter you against rolling windows (a 5-hour session, a 7-day week) or a prepaid balance. The numbers live in each vendor's web app, in undocumented endpoints, or in HTTP response headers; there is no side-by-side view, and the usage endpoints themselves rate-limit aggressively, so every tool that wants the number must not poll on its own. llmedometer polls once, writes one file, and everything else reads that file.
 
-Subscription LLM plans (Claude Pro/Max, ChatGPT Plus/Pro, and the like) do **not** quote a hard token ceiling the way a metered API bill does. Instead they meter you against a *rolling window* (a 5-hour session, a 7-day week) or a *prepaid balance* (DeepSeek). The provider's own UIs expose this, but:
+## Install
 
-- The numbers are buried in a web app, not your terminal or taskbar.
-- There's no single place to see all of your providers side by side.
-- The data is usually only available as **HTTP response headers** on a live API call — not a dedicated "check usage" endpoint.
+Rust toolchain (edition 2021). Linux is the primary target; the activity signal (below) is Linux-only.
 
-llmedometer's job is to surface exactly those numbers, normalized, with the specific units each provider actually reports (a utilization fraction, a remaining-token count, a dollar balance, etc.).
+```sh
+git clone <this repo> && cd llmedometer
+cargo build --release                       # console, mini, serve, doctor, install
+cargo build --release --features tray       # + system-tray gauge (StatusNotifierItem)
+install -m755 target/release/llmedomed ~/.local/bin/
+```
 
----
+Then, optionally, run the watcher as a systemd user service:
 
-## What a "meter" means here
+```sh
+llmedomed --install          # writes ~/.config/systemd/user/llmedomed.service, enable --now
+llmedomed --serve            # dashboard on http://127.0.0.1:47842/ (reads what the service writes)
+```
 
-Most subscription plans do not expose a fixed token limit. What they *do* expose is a **fraction of the window used**, a **remaining count in the provider's own unit**, or a **balance**. llmedometer captures whatever is available and expresses it as one of three shapes:
+## Quick start
 
-| Shape | Meaning | Example source |
+```sh
+llmedomed --doctor     # which providers are detected, working, failing, and why
+llmedomed              # one-shot console view of every detected provider
+llmedomed --watch      # refresh in place every 30 s; also writes the state file
+llmedomed --mini -w    # one line per provider, for a terminal you keep open
+llmedomed --serve      # web dashboard (pure reader of the state file)
+llmedomed --json       # raw snapshot as JSON, for scripts
+```
+
+With no config file, providers are **auto-detected** from credentials already on the machine:
+
+| Provider | Detected from | Override |
 |---|---|---|
-| **Window fraction** | `used_fraction ∈ [0,1]` over a rolling window, with a reset timestamp | Claude 5h/7d utilization |
-| **Remaining count** | absolute `remaining` and `limit` in a unit (tokens, requests) | OpenAI `x-ratelimit-remaining-*` |
-| **Balance** | a monetary (or credit) balance that is *the* limit; nothing resets | DeepSeek prepaid balance |
+| Anthropic | `~/.claude/.credentials.json` (Claude Code login) | `ANTHROPIC_OAUTH_TOKEN` |
+| OpenAI / ChatGPT | `~/.codex/auth.json` (`codex login`) | `OPENAI_ACCESS_TOKEN` + `OPENAI_ACCOUNT_ID` |
+| DeepSeek | — | `DEEPSEEK_API_KEY` |
+| OpenRouter | — | `OPENROUTER_API_KEY` |
 
-The library reports the shape it actually got from the provider, and each display module renders whatever is available — never inventing a number the provider didn't send.
+In long-running modes credentials are re-read every cycle, so a token refresh, login or logout is picked up without a restart. A provider whose credential fails auth is dropped from the live view until the credential changes (REVIEW C7 covers the explicit-config case).
 
----
+## What a meter means
 
-## Architecture at a glance
+The core model never invents a number the provider didn't send. Each provider reports one or more of:
 
-```
-┌─────────────────────────────────────────────────────────────────────┐
-│                            llmedometer (crate)                      │
-│                                                                     │
-│   ┌───────────────┐      ┌───────────────────────────┐              │
-│   │   Providers   │      │        Core meter model   │             │
-│   │  (families)   │      │  MeterReading, Window,     │             │
-│   │               │      │  Balance, Reset, Unit      │             │
-│   │  ┌──────────┐ │      └──────────────┬────────────┘             │
-│   │  │ Anthropic│ │                     │                          │
-│   │  ├──────────┤ │      ┌──────────────▼────────────┐             │
-│   │  │  OpenAI  │ │─────▶│   Provider (trait)         │            │
-│   │  ├──────────┤ │ fetch│   + fetch() -> MeterReading│            │
-│   │  │ DeepSeek │ │      │   + capabilities()        │             │
-│   │  └──────────┘ │      └──────────────┬────────────┘             │
-│   └───────┬───────┘                     │                          │
-│           │ auth/config                 │ normalized readings       │
-│           ▼                             ▼                          │
-│   ┌───────────────┐            ┌───────────────────────────┐       │
-│   │  Config +      │            │      Display modules        │      │
-│   │  credentials   │            │  ┌─────────┐ ┌──────────┐  │      │
-│   └───────────────┘            │  │  tui /   │ │  tray    │  │      │
-│                                │  │  console │ │  (gauge) │  │      │
-│                                │  └─────────┘ └──────────┘  │      │
-│                                └───────────────────────────┘       │
-└─────────────────────────────────────────────────────────────────────┘
-```
+- **Window** — `used_fraction` (0–1) of a rolling window plus a reset time, e.g. Anthropic's 5-hour and 7-day windows, ChatGPT's primary/secondary windows, an OpenRouter key limit. One window may be flagged *binding* (the one that will stop you first).
+- **Balance** — an amount and currency, e.g. DeepSeek's prepaid balance, OpenRouter credits, ChatGPT extra-usage credits. A balance renders as a fraction only if you give it a `budget_usd` denominator; otherwise it's shown as an amount.
+- **Status** — `active` / `warning` / `rate_limited` / `unknown`. `unknown` means the fetch failed; the previous good reading is kept and marked degraded rather than flickering to empty.
 
-Three layers:
+## Modes and flags
 
-1. **Providers** — one module per provider. Owns auth, knows how to hit that provider's real data surface, and translates the response into the common meter model. This is the extension point.
-2. **Core meter model** — provider-agnostic types: `MeterReading`, `Window`, `Balance`, `Reset`, `Unit`, and the `Provider` trait that every provider implements.
-3. **Display modules** — stateless consumers of a `MeterReading`. They know nothing about any specific provider. Two ship first: a console/TUI module and a tray-gauge module.
+| Flag | Effect |
+|---|---|
+| `-o, --once` | Print once and exit (default). |
+| `-w, --watch` | Refresh in place every `--interval` seconds; write the state file each cycle. |
+| `-i, --interval <secs>` | Poll interval (default 30). Provider 429s add exponential backoff on top. |
+| `--mini` | One line per provider, rewritten in place. Combine with `--watch`. |
+| `--json` | Print the raw readings as JSON and exit. |
+| `--doctor` | Diagnose every known provider (working / detected-but-failing / not detected, with fix hints) and show the activity-signal endpoints. |
+| `--no-color` | Disable ANSI colour. Colour is also disabled when stdout is not a TTY or `NO_COLOR` is set. (The flag itself is currently a no-op — REVIEW C3; use `NO_COLOR=1`.) |
+| `--state-file <path>` | Where the snapshot is written (default `~/.cache/llmedomed/latest.json`; env `LLMEDOMED_STATE_FILE`). |
+| `--active-window <secs>` | Recency window for the activity signal (default 15). |
+| `--serve` | Serve the web dashboard; never touches providers. `--bind` (default `127.0.0.1`), `--port` (default `47842`). |
+| `--tray` | System-tray gauge (needs the `tray` feature). Implies continuous watch. |
+| `--install` | Write, enable and start a systemd *user* unit running `--watch`. `--no-start`, `--unit-name`. |
+| `-c, --config <file>` | TOML config (see below). |
 
-The clean seam is the `Provider` trait + `MeterReading`. Add a provider, or add a display, and neither side changes the other.
+## The state file (the bus)
 
----
+`--watch` is the only thing that talks to providers. After every fetch cycle it atomically writes `~/.cache/llmedomed/latest.json`:
 
-## Crate layout
-
-A single Cargo workspace, library-first:
-
-```
-llmedometer/
-├── Cargo.toml                 # workspace
-├── crates/
-│   ├── llmedometer-core/      # meter model + Provider trait + config types (no I/O, no deps)
-│   ├── llmedometer-providers/ # anthropic/, openai/, deepseek/ + a registry
-│   ├── llmedometer-console/   # console + TUI display module
-│   ├── llmedometer-tray/      # tray-gauge display module (feature-gated)
-│   └── llmedomed/             # binary: config loading, polling loop, dispatches to modules
-└── README.md
-```
-
-- **`llmedometer-core`** is dependency-light and I/O-free: types + the `Provider` trait + an in-memory `MeterStore`. Testable in isolation; no HTTP, no tokio.
-- **`llmedometer-providers`** depends on `core` + `reqwest`. Each provider is its own file/module behind the `Provider` trait.
-- **Display crates** depend on `core` only (a `MeterReading` is all they need).
-- **`llmedomed`** wires it together: reads config, resolves credentials, runs the polling loop, and hands readings to whichever display modules are enabled.
-
-The workspace split keeps the library consumable (`use llmedometer_core::Provider`) even if you never run the binary.
-
----
-
-## The core model (speculative API)
-
-```rust
-// llmedometer-core
-
-/// The single unit of output from any provider: "here's where you are now."
-pub struct MeterReading {
-    pub provider: ProviderId,
-    pub fetched_at: SystemTime,
-    /// One or more windows (Claude: 5h + 7d) OR one balance (DeepSeek).
-    pub windows: Vec<WindowReading>,
-    pub balance: Option<BalanceReading>,
-    pub status: Status,          // Active | Warning | RateLimited | Unknown
-    /// Which window is the binding constraint, if the provider says so.
-    pub binding: Option<Binding>,
-    /// Free-form provider notes ("fallback available", "overage disabled: ...").
-    pub notes: Vec<String>,
-}
-
-pub struct WindowReading {
-    pub label: String,           // "5-hour session", "7-day week"
-    pub used_fraction: f64,      // 0.0..=1.0 (can exceed 1.0 if over limit)
-    pub reset_at: Option<SystemTime>,
-    /// Present when the provider reports absolute counts, not just a fraction.
-    pub counts: Option<Counts>,
-    pub unit: Unit,
-}
-
-pub struct Counts { pub limit: u64, pub remaining: u64 }
-
-/// What the provider actually measures. Honesty about units is the point.
-pub enum Unit {
-    Tokens,
-    Requests,
-    Fraction,      // pure window fraction, no absolute unit
-    Currency { amount: f64, symbol: String },  // DeepSeek balance
-}
-
-pub struct BalanceReading {
-    pub total: f64,
-    pub granted: Option<f64>,   // DeepSeek splits granted vs topped-up
-    pub topped_up: Option<f64>,
-    pub symbol: String,
-}
-
-pub trait Provider {
-    fn id(&self) -> ProviderId;
-    fn name(&self) -> &str;
-    /// What this provider can report. Lets displays render only what exists.
-    fn capabilities(&self) -> Capabilities;
-    /// Hit the provider's real surface and translate to a reading.
-    async fn fetch(&self, ctx: &FetchContext) -> Result<MeterReading, ProviderError>;
+```json
+{
+  "generated_at": "2026-09-17T07:56:03Z",
+  "providers": [
+    {
+      "id": "anthropic",
+      "name": "Anthropic (Claude Max)",
+      "status": "active",
+      "headline": { "kind": "percent", "value": 0.47, "label": "7-day week",
+                    "reset_at": "2026-09-20T03:59:59Z", "is_binding": true },
+      "windows": [ { "label": "5-hour session", "value": 0.05, "reset_at": "…", "is_binding": false }, "…" ],
+      "balance": null,
+      "notes": ["extra-usage credits: disabled (out_of_credits)"],
+      "fetched_at": "2026-09-17T07:56:03Z"
+    }
+  ],
+  "headline": "anthropic",
+  "degraded": 0,
+  "active": ["anthropic"],
+  "active_window_secs": 15.0
 }
 ```
 
-`FetchContext` carries the HTTP client, the resolved credential, and a timeout. `Capabilities` is a small struct (e.g. `can_report_fraction`, `can_report_counts`, `can_report_balance`, `reports_reset_time`) so a display never asks for a field the provider can't provide.
+- `headline` is the provider id in the worst state (rate-limited → warning → active), for single-slot displays.
+- `degraded` counts providers whose latest fetch failed.
+- `active` lists providers with traffic inside `active_window_secs` (next section).
 
----
+`--serve`, the tray, status-bar scripts — anything that wants the numbers — read this file and make **no API calls of their own**, so refreshing a bar every second costs nothing. `GET /api/state` on the dashboard returns the file verbatim (503 if it is missing or corrupt).
 
-## Providers (what each one actually exposes)
+## "Active now": the socket-level activity signal
 
-Each provider module is defined by **which surface it reads** and **how it authenticates**. The details below are the research findings that will drive the implementation; each needs a live verification pass before we trust it in code.
+Each provider card shows whether that provider is **being used right now**. The signal comes from the transport layer, so it works for any client — Hermes, Claude Code, Codex, a `curl` loop in bash — with no cooperation from the client and no extra provider API calls.
 
-### Anthropic — Claude Pro / Max (`~`)
+Every request to a metered provider is a TCP connection from this machine to that provider's endpoint, and the kernel reports per socket how long ago data last moved (`TCP_INFO`). The watcher:
 
-Claude's subscription usage is reported **only as HTTP response headers on a live API call** — there is no "check usage" endpoint. Two distinct header families exist depending on auth:
+1. resolves each enabled provider's inference hosts every 5 minutes — `api.anthropic.com`; `chatgpt.com` and `api.openai.com`; `api.deepseek.com`; `openrouter.ai`; plus any configured `base_url`;
+2. every 2 s dumps established TCP sockets via netlink `sock_diag` (unprivileged; its own polling sockets are excluded) and marks a provider active if any socket to one of its endpoints moved data within `--active-window`;
+3. writes `active` to the state file whenever the set changes.
 
-- **API key** (`x-api-key`): per-minute token-bucket limits — `anthropic-ratelimit-{requests,tokens,input-tokens,output-tokens}-{limit,remaining,reset}`. This is the documented metered-API path.
-- **OAuth subscription** (`Authorization: Bearer`, i.e. Claude Pro/Max): a `~` **undocumented** unified set, expressed as *utilization fractions*, not remaining counts:
-  - `anthropic-ratelimit-unified-5h-utilization` — 0.0–1.0 of the rolling 5-hour session
-  - `anthropic-ratelimit-unified-5h-reset` — epoch-seconds reset
-  - `anthropic-ratelimit-unified-7d-utilization` / `-reset` — the 7-day weekly window
-  - `anthropic-ratelimit-unified-status` — `active` / `warning` / `rate_limited`
-  - `anthropic-ratelimit-unified-representative-claim` — which window is binding (`five_hour` | `seven_day`)
+**Never counted:** loopback, RFC 1918 private, link-local, CGNAT (100.64/10), IPv6 ULA/link-local, and `localhost`/`*.local`/`*.lan` hostnames. A `base_url` pointing at a local proxy or a LAN inference box is silently ignored.
 
-The headers appear to require the `anthropic-beta: oauth-2025-04-20` beta header on the OAuth path and a *minimal probe call* (1 max token, tiny prompt) to elicit a response. These facts are reverse-engineered from Claude Code / the CLI binary and community captures; **we will confirm each header name and the beta-header requirement with a live probe before implementing.**
+**Known blind spots:** traffic through an HTTP proxy or userspace VPN (the proxy is the peer); clients in another network namespace (containers); CDN edges shared with unrelated sites (`chatgpt.com` and `openrouter.ai` are Cloudflare-fronted, so a busy edge can produce a false positive). The signal cannot tell you *which model* is in use. Non-Linux builds always report `active: []`. `llmedomed --doctor` prints the resolved endpoints and whether the socket dump works on your host.
 
-- **Shape:** `WindowFraction` (two windows: 5h + 7d) + reset times + status.
-- **Auth sources (in priority order):** a Claude Code OAuth token from `~/.claude/.credentials.json`, or a user-supplied OAuth bearer, or a plain API key (different header family).
+## Configuration
 
-### OpenAI — ChatGPT Plus / Pro + API (`~`)
-
-OpenAI has **two different surfaces**, and which one applies depends on whether you mean the ChatGPT subscription or the metered API:
-
-- **Metered API (API key):** documented rate-limit headers on every response —
-  `x-ratelimit-limit-{requests,tokens}`, `x-ratelimit-remaining-{requests,tokens}`, `x-ratelimit-reset-{requests,tokens}`, plus optional project-scoped `x-ratelimit-{limit,remaining,reset}-project-tokens`. This is a **Remaining count** shape (absolute tokens + reset).
-- **ChatGPT subscription (Plus/Pro/Codex):** the limits are *5-hour + weekly windows* but are managed in the ChatGPT web app (`Settings → Usage`) and are **not exposed as a clean public header** the way Anthropic's are. `~` The most reliable programmatic path is a probe request whose response headers, or the ChatGPT session's internal usage state, reveal the window. **This is the least certain surface of the three and will be validated early — if it turns out to be web-session-only, the OpenAI module may fall back to API-key rate limits and clearly label the subscription window as `Unknown`.**
-
-- **Shape:** `Remaining count` (tokens/requests + reset) for the API path; `WindowFraction` (5h + weekly) for the subscription path, if it can be read.
-- **Auth:** `OPENAI_API_KEY` for the API surface; a ChatGPT session cookie / `Authorization: Bearer` for the subscription surface (to be confirmed).
-
-### DeepSeek — prepaid API balance
-
-DeepSeek is the odd one out: **no window resets at all.** The API is billed from a **prepaid balance**, and that balance *is* the limit. When it hits zero, requests return HTTP `402 Insufficient Balance`.
-
-- **Surface:** `GET https://api.deepseek.com/user/balance` with the ordinary API key as `Bearer`. `~` The response splits the wallet into `granted` and `topped_up` per currency; DeepSeek spends granted first and grants can expire. We will confirm the exact JSON shape.
-- **Shape:** `Balance` (monetary). There is no `used_fraction` and no reset — the gauge for DeepSeek shows **remaining balance vs. a user-configured "budget" denominator**, or simply the balance + a "top up needed" state at zero. This is the honest representation; we will not fabricate a percentage the provider doesn't give.
-- **Auth:** `DEEPSEEK_API_KEY` (plain bearer).
-
-> **Design consequence:** the meter model must treat "balance" as a first-class shape, distinct from "window fraction" and "remaining count." A DeepSeek gauge is not the same kind of dial as a Claude gauge, and the UI should say so.
-
-### Extending to a new provider
-
-Add a provider by writing one module that (1) implements `Provider` for its real surface, (2) declares its `Capabilities`, and (3) registers itself. No display module changes, no core changes. The seam is the trait + `MeterReading`.
-
----
-
-## Display modules
-
-Both display modules are **pure consumers of `MeterReading`** and know nothing about any provider. Each renders only what `Capabilities` says is present.
-
-### 1. Console / TUI (`llmedometer-console`)
-
-The default, zero-GUI module. Two modes:
-
-**One-shot (script-friendly):**
-
-```
-$ llmedomed console --once
-Claude (Max)
-  5-hour session  ████████░░░░░░░░░░  48%   resets in 2h 14m
-  7-day week      ██████░░░░░░░░░░░░  31%   resets Fri 08:00
-  status: active · binding: 5-hour
-
-OpenAI (API)
-  tokens    812,400 / 1,500,000 remaining   resets in 6m
-  requests  1,190 / 2,000 remaining         resets in 6m
-
-DeepSeek (API)
-  balance   $14.20  (granted $8.00 · topped-up $6.20)  — top up when 0
-```
-
-**TUI (watch mode):** `ratatui`-based, one row per provider/window, live-updating, colored by status (green → amber → red). Keys: `r` refresh now, `p` pause, `q` quit. This is where the "at a glance" lives in a terminal.
-
-### 2. Tray gauge (`llmedometer-tray`)
-
-A system-tray module using the [`tray`](https://docs.rs/tray) crate (cross-platform `TrayIcon`, `Send+Sync`, async-friendly; native X11 / `NSStatusItem` / `Shell_NotifyIcon`). **One tray icon**, showing the primary provider's gauge; the tooltip summarizes all providers.
-
-- **Icon design:** a status-colored donut ring (fill = the binding window's `used_fraction`) drawn around the **Anthropic brand mark**, so it's recognizable at a glance *and* shows consumption. The ring is dynamic (recomputed each refresh); the mark is a bundled PNG rendered from the MIT-licensed [thesvg](https://github.com/glincker/thesvg) collection (see `assets/LICENCE-thesvg.txt`).
-- **Rendering:** `render_gauge` draws the arc (pure, unit-tested); `load_mark` decodes the PNG; `composite_mark` alpha-blends the mark onto the ring. For providers with **no** fraction (a balance-only provider), the ring renders faint and the tooltip carries the balance — no fake percentage.
-- **Wiring:** `TrayRuntime` (feature-gated on `tray`) owns the `tray::TrayIcon` and pushes `set_icon`/`set_tooltip` each refresh. The `llmedomed` binary exposes `--tray` (or config `tray = true`), which implies continuous watch so the gauge keeps updating.
-- **Refresh:** the same polling loop + per-provider rate-limit backoff as the console drives icon + tooltip updates on the configured interval.
-
-> **Verified icon:** `cargo run -p llmedometer-tray --features tray --bin llmedometer-render-icon` dumps the composite to `/tmp/tray_icon.png`.
-
-> **⚠ Platform reality (measured on this host):** the `tray` crate's Linux backend is **legacy XEmbed / X11** (`x11rb`, `_NET_SYSTEM_TRAY` / `MANAGER`). On a **Wayland** session whose tray is a **StatusNotifierItem** host (e.g. waybar, which runs an SNI watcher on D-Bus), the icon **will not appear** — verified: the process runs and "attaches" to the X socket without error, but never enters the watcher's `RegisteredStatusNotifierItems` (only libappindicator-based clients, e.g. Steam, do). So on this box the tray feature *builds and runs* but is invisible. To get a real tray icon on Wayland you need a StatusNotifierItem backend (e.g. `tray-icon` with its `gtk`/libappindicator feature) — noted as the next step if the tray is a priority here. On X11 desktops the current `tray` backend works as-is.
-
-### 3. Web dashboard (`llmedomed --serve`) and the "active now" signal
-
-`--serve` is a loopback HTTP dashboard (`http://127.0.0.1:47842/`) that renders the shared state file (`~/.cache/llmedomed/latest.json`, written by `--watch`). It makes no provider calls and needs no credentials.
-
-Each provider card also shows whether that provider is **being used right now**. That signal is **socket-level and harness-agnostic**: every request to a metered provider is a TCP connection from this machine to that provider's endpoint, and the kernel reports per socket how long ago data last moved (`TCP_INFO`). The watcher:
-
-1. resolves each enabled provider's inference hosts (`api.anthropic.com`, `chatgpt.com` + `api.openai.com`, `api.deepseek.com`, `openrouter.ai`, plus any configured `base_url`) every 5 minutes;
-2. every 2 s dumps established TCP sockets via netlink `sock_diag` (unprivileged; its own polling sockets are excluded), and marks a provider active if any socket to one of its endpoints moved data within `--active-window` (default 15 s);
-3. writes the result to the state file as `active: [...]` (plus `active_window_secs`) whenever it changes.
-
-This works for any client — Hermes, Claude Code, Codex, a `curl` loop — with no cooperation from it and no extra provider API calls. Loopback, LAN, link-local, CGNAT and IPv6 ULA endpoints never count, so a `base_url` pointing at a local proxy or a LAN inference box is ignored. Known blind spots: traffic through an HTTP proxy / userspace VPN (the proxy is the peer), harnesses in another network namespace (containers), and CDN edges shared with unrelated sites (possible false positive for Cloudflare-fronted hosts). Linux only; on other platforms `active` is always empty. `llmedomed --doctor` prints the resolved endpoints and whether the dump works on your host.
-
----
-
-## Configuration & credentials
-
-**No config required.** Run `llmedomed` bare and it auto-enables every provider whose credential it can find on the machine — a Claude Code login, a Codex token, or an API key in the environment — and shows a meter for each, skipping the rest. Add a `config.toml` only to narrow the set, point a provider at a custom endpoint, or set a budget denominator.
-
-When a config is given, credentials resolve in this order:
-
-1. Explicit in `config.toml` (for local dev only).
-2. Environment variables: `ANTHROPIC_OAUTH_TOKEN`, `OPENAI_ACCESS_TOKEN`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY` (plus `OPENAI_ACCOUNT_ID` for the ChatGPT path).
-3. Provider credential files: Claude Code token at `~/.claude/.credentials.json`; ChatGPT token + account id at `~/.codex/auth.json`.
+Optional. Without a file, everything is auto-detected. With a file, only the listed providers are used and the file's `[general]` values apply.
 
 ```toml
-# config.toml — every section optional; only list the providers you want
 [general]
 refresh_secs = 30
+no_color = false
+serve = false
+serve_port = 47842
 
-# kind tags are snake_case: anthropic | open_ai | deep_seek | open_router
 [[providers]]
 kind = "anthropic"
+# token = "sk-ant-oat01-…"                      # overrides the credentials file
+# credentials_path = "~/.claude/.credentials.json"
+# base_url = "https://api.anthropic.com"
 
 [[providers]]
-kind = "open_ai"        # ChatGPT / Codex subscription usage
+kind = "open_ai"                                 # ChatGPT / Codex subscription
+# access_token = "…"
+# account_id = "…"
+# base_url = "https://chatgpt.com"
 
 [[providers]]
 kind = "deep_seek"
-# budget_usd = 50.0     # optional denominator for the balance gauge
+# api_key = "sk-…"                               # or DEEPSEEK_API_KEY
+budget_usd = 20.0                                # lets the balance render as a fraction
 
 [[providers]]
 kind = "open_router"
-# budget_usd = 100.0    # optional, when the key has no credit limit
+# api_key = "sk-or-…"                            # or OPENROUTER_API_KEY
+budget_usd = 50.0                                # used when the key has no limit set
 ```
 
----
+Note the config `kind` names (`open_ai`, `deep_seek`, `open_router`) differ from the runtime ids in the state file (`openai`, `deepseek`, `openrouter`). Keys in the file are read at startup and on every cycle; env vars are read every cycle too.
 
-## The polling loop
+## Providers: what each one actually exposes
 
-`llmedomed` owns one async loop (tokio). On each tick it `fetch()`es every enabled provider **concurrently** (each behind its own timeout), writes results into a shared `MeterStore` (a `tokio::sync::RwLock<HashMap<ProviderId, MeterReading>>`), and pushes to every active display module. A display that can't keep up simply reads the latest value — no coupling, no backpressure.
+Every endpoint marked `~` is undocumented or reverse-engineered from a vendor's own client and may change without notice. `--doctor` is the first thing to run when a provider stops working.
 
-- **Concurrency:** `futures::future::join_all` over provider fetches.
-- **Failure isolation:** one provider failing (429, 402, network) never blocks the others; the reading carries `status: Unknown` + a `note` and the display shows it as stale/offline.
-- **Cost awareness:** every Anthropic probe is a *minimal* call (1 max token). The loop rate-limits probes and can be configured to fetch-on-demand only when a display is attached, to keep the ~$0.001/call probe cost negligible.
+| Provider | Endpoint | Auth | Reports |
+|---|---|---|---|
+| Anthropic `~` | `GET https://api.anthropic.com/api/oauth/usage` with `anthropic-beta: oauth-2025-04-20` | Claude Code OAuth access token | `limits[]` → windows (5-hour, 7-day, scoped 7-day) with `percent`, `severity`, `resets_at`, `is_active` (binding); extra-usage credit notes |
+| OpenAI / ChatGPT `~` | `GET https://chatgpt.com/backend-api/wham/usage` + `ChatGPT-Account-Id` | Codex CLI OAuth access token | `rate_limit.primary_window` / `secondary_window` (`used_percent` or legacy `percent_left`), `additional_rate_limits[]`, optional `credits.balance` |
+| DeepSeek | `GET https://api.deepseek.com/user/balance` (documented) | API key | `balance_infos[]` per currency (total / granted / topped-up); `is_available == false` → rate_limited |
+| OpenRouter | `GET https://openrouter.ai/api/v1/auth/key`, fallback `GET /api/v1/credits` (documented) | API key | With a key limit: window (`limit`, `limit_remaining`, `limit_reset` as a note). Without: credit balance |
 
----
+Platform API keys for Anthropic and OpenAI are **not** supported: those are metered per-call, not against a subscription window.
 
-## Error handling philosophy
+## Architecture
 
-Providers are flaky surfaces, especially the undocumented ones. The rules:
+```
+crates/
+  llmedometer-core       pure model: MeterReading / Status / Provider trait, Config,
+                         StateFile builder, activity join (no I/O)
+  llmedometer-providers  one module per provider + registry (config → providers,
+                         auto-detect, live credential re-resolution, activity hosts)
+  llmedometer-console    full and --mini renderers (pure functions of readings)
+  llmedometer-tray       gauge icon compositing; SNI tray runtime behind `tray`
+  llmedomed              the binary: CLI, watch loop, activity sampler (netlink),
+                         --serve (tiny_http + web/index.html), --doctor, --install
+```
 
-- **Never fabricate.** If a provider can't report a value, the field is `None` / `Unknown`, and the UI renders an explicit "n/a" — not a guessed number.
-- **Degrade, don't crash.** A 402/429/network error becomes a per-provider `ProviderError`, surfaced as `status: Unknown` + a human note.
-- **Surface the why.** Errors carry the raw HTTP status and, where useful, the offending header, so a user can debug a provider-side change.
-- **Recover automatically.** The loop retries on the next tick; transient failures self-clear.
+Data flows one way: providers → `MeterReading` → `MeterStore` → renderers and the state file. Displays know nothing about any provider; providers know nothing about any display. The activity sampler is the only host-specific code and lives in the binary; its pure half (`core::active`) is tested without a network.
 
----
+Design rules the code follows:
 
-## Extending: adding a provider (the contract)
+- **Never fabricate.** No reset time, percentage or balance that the provider didn't send.
+- **Degrade, don't crash.** Any provider error becomes a `status: unknown` reading; the loop continues; the last good reading is kept through 429s.
+- **One poller, many readers.** Only `--watch` hits the network. Everything else reads `latest.json`.
+- **Re-resolve credentials every cycle.** Claude Code and Codex rewrite their token files on refresh.
+- **Blocking, no async runtime.** Fetches use `reqwest::blocking` with 5 s connect / 15 s request timeouts.
 
-To add provider **X**:
+### Adding a provider
 
-1. Create `crates/llmedometer-providers/src/x.rs`.
-2. Implement `Provider`:
-   - `id()` / `name()` / `capabilities()`.
-   - `fetch()`: build the request with `FetchContext`, hit X's real surface, parse the response, map to `MeterReading` (windows and/or balance), set `status` and `binding`.
-3. Add `x` to the provider registry and to `config.toml`'s known provider keys.
-4. Done. No changes to `core`, `console`, or `tray`.
+1. Add a `ProviderCfg` variant in `core/config.rs`.
+2. Write `providers/src/<name>.rs` implementing `Provider` (`id`, `name`, `capabilities`, `fetch`) with a pure `parse_*` function and unit tests on real response fixtures.
+3. Wire it into `registry.rs`: `from_config`, the `LiveProvider` impl, `resolve_cfg`, `credential_material`, `provider_id`, `display_name`, `probe`, `auto_detect`, `activity_targets`, and the doctor hints. (Collapsing these into one descriptor per provider is on the to-do list — see `REVIEW.md` D1.)
 
-The whole design exists so this is a ~100-line file, not a refactor.
+No display changes are needed.
 
----
+## Tray
 
-## Roadmap / implementation order
+`--features tray` pulls in `tray-icon` with the `ksni` backend (StatusNotifierItem over D-Bus), which is what Wayland bars (waybar, sway, Hyprland), KDE and GNOME-with-extension expect. No GTK or libappindicator. The icon is a status-coloured vertical fill bar over the Anthropic brand mark (PNG from the MIT-licensed [thesvg](https://github.com/glincker/thesvg) collection, `assets/LICENCE-thesvg.txt`); the tooltip carries the primary provider's numbers. Currently single-provider and Anthropic-branded. `cargo run -p llmedometer-tray --features tray --bin llmedometer-render-icon` dumps the composite to `/tmp/tray_icon.png`.
 
-1. **Verify the surfaces** (the riskiest, least-certain work). Live probes for each provider's header/endpoint + auth. Document confirmed vs. `~` in `PROVIDERS.md`. *Nothing downstream is trustworthy until this lands.*
-2. `llmedometer-core`: model + `Provider` trait + `MeterStore`. Unit-tested with fake providers.
-3. `llmedometer-providers`: DeepSeek (simplest, documented), then OpenAI API path, then Anthropic OAuth path, then OpenAI subscription path.
-4. `llmedometer-console`: one-shot, then TUI.
-5. `llmedomed` binary: config, polling loop, module dispatch.
-6. `llmedometer-tray`: gauge rendering + platform wiring.
-7. Polish: status colors, stale-data handling, `--json` output for scripting.
+## Development
 
----
+```sh
+cargo test --workspace                          # 69 tests, all offline except the sock_diag smoke test
+cargo test --workspace --features llmedomed/tray
+cargo clippy --workspace --all-features
+```
 
-## Open questions (to resolve during review)
+`REVIEW.md` holds the current design/code review with open findings and a suggested order of work.
 
-- **OpenAI subscription surface** — can we read the ChatGPT 5h/weekly window programmatically at all, or is it web-session-only? (Determines whether the OpenAI module is "two honest shapes" or "API shape + `Unknown` subscription".)
-- **Anthropic probe cost** — acceptable to poll every 30s, or should Anthropic be fetch-on-demand / longer interval?
-- **DeepSeek gauge semantics** — balance-against-budget vs. just show the balance. (Leaning: show balance + "top up" state; budget is optional.)
-- **`tray` vs. `tray-icon`** — confirm `tray` maturity on the target platforms before committing.
-- **Scope** — is the Anthropic *API-key* header family (metered API) in scope for v1, or only the subscription OAuth path?
+## Status
 
----
-
-## Notes on sources
-
-The provider data surfaces descrbed above were researched from public docs and community reverse-engineering as of September 2026. Items marked `~` are **not guaranteed stable** and are treated as design inputs to be verified with a live probe before implementation. This README is a *speculative design document*; the API shapes and endpoints will be finalized against real responses in step 1 of the roadmap.
+Working and in daily use on Linux/Wayland: Anthropic verified live; OpenAI, DeepSeek and OpenRouter parsers unit-tested against captured responses; socket activity signal verified live. Endpoints researched September 2026. Licence: MIT OR Apache-2.0.

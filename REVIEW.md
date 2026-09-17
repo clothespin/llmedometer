@@ -1,8 +1,10 @@
 # llmedometer — design & code review
 
-**Reviewed:** commit `48147f2` (workspace of 5 crates, ~6.4 kLOC incl. README/HTML)
-**Scope:** architecture, correctness, API-surface fidelity, operability, tests, docs. Review only — no source was changed.
-**Method:** full read of every `.rs`/`.html`/`.toml`; `cargo build`, `cargo test --workspace` (default and `--features llmedomed/tray`), `cargo clippy`, `cargo fmt --check`; live `--doctor` and a short `--watch` against the credentials on this machine; OpenRouter behaviour checked against the current OpenRouter docs.
+**Reviewed:** commit `48147f2`; updated at `67501c5` after the activity-signal rework (workspace of 5 crates, ~6.8 kLOC incl. README/HTML)
+**Scope:** architecture, correctness, API-surface fidelity, operability, tests, docs.
+**Method:** full read of every `.rs`/`.html`/`.toml`; `cargo build`, `cargo test --workspace` (default and `--features llmedomed/tray`), `cargo clippy`, `cargo fmt --check`; live `--doctor`, `--watch` and `--serve` against the credentials on this machine; OpenRouter behaviour checked against the current OpenRouter docs.
+
+**Changes since the first pass** (commit `873c905`): the Hermes `state.db` activity source is gone, replaced by a harness-agnostic socket-level source (netlink `sock_diag` + `TCP_INFO`); `rusqlite` removed; `--serve` is a pure reader; the state file carries `active`; README rewritten against the code. Findings C5, D6 and the whole of the old §7 are closed; D10 adds findings on the new code.
 
 ---
 
@@ -12,10 +14,10 @@ The bones are good. The three-layer split (providers → core model → displays
 
 1. A handful of **real correctness bugs**, two of which are in the shared status logic and the OpenRouter balance path, that unit tests currently pass *around* rather than catch.
 2. **CLI flags that are silently ignored** (`--no-color`, `-i` with a config file, `--serve` without credentials).
-3. **The README describes a different program** (async/tokio, ratatui, header-probing, XEmbed tray) and leaks a milestone plan (M4/M5, waybar, mako, `--jsonl`, Hermes state DB) that does not exist in this repo.
-4. **The extension seam is not what the README claims.** Adding a provider touches ~8 match arms across `registry.rs`, not one file.
+3. ~~The README describes a different program.~~ Rewritten at `67501c5`; it now documents every flag, the state-file schema, the activity signal and the real provider surfaces.
+4. **The extension seam is wider than it should be.** Adding a provider touches ~9 match arms across `registry.rs` (now including `activity_targets`), not one file.
 
-Verified state at review time: all 59 tests pass; 20 clippy warnings; `cargo fmt --check` reports 74 diffs; `--doctor` correctly reports Anthropic working (7-day 46%), ChatGPT 401, DeepSeek/OpenRouter not detected.
+Verified state: all 69 tests pass (59 original + 10 for the activity source); 20 clippy warnings in pre-existing code, none in the new modules; `cargo fmt --check` still reports diffs in older files; `--doctor` reports Anthropic working (7-day 47%) or 429ing, ChatGPT 401, DeepSeek/OpenRouter not detected, and lists the resolved activity endpoints; `--watch` wrote `active: ["anthropic"]` while a Claude session was running and `--serve` served it without credentials.
 
 ---
 
@@ -27,6 +29,7 @@ Verified state at review time: all 59 tests pass; 20 clippy warnings; `cargo fmt
 - **Live credential re-resolution + `AuthGate`.** Correctly identifies that Claude Code / Codex rewrite their token files, and avoids hammering a dead credential. The fingerprint-until-changed idea is right.
 - **Keep-last-good on 429.** `live_cycle` keeps the previous reading for a rate-limited provider instead of flickering to "—". Correct call for Anthropic's aggressive 429s.
 - **Atomic state-file writes; loopback-only dashboard; no in-memory cache on `/api/state`.** All correct defaults.
+- **Harness-agnostic activity signal.** Reading `TCP_INFO` idle times via `sock_diag` gives sub-second "in use" detection with zero provider calls and zero cooperation from the client. The pure join (`core::active`) is tested without a network; the Linux half fails soft; own sockets are excluded so the poller never counts as usage.
 - **`--doctor`** is genuinely useful and its output is clear.
 - **`--install` records real systemd state** rather than assuming success.
 
@@ -70,9 +73,9 @@ if !cli.no_color && std::env::var("NO_COLOR").is_ok() { cfg.general.no_color = t
 
 `load_config` builds a default `Config` from the CLI interval, then **replaces it wholesale** with the parsed file. Verified: `-c cfg.toml --watch -i 7` prints "refresh every 30s". The same overwrite drops nothing else today only because `general.console`, `general.watch`, and `general.serve_port` are never read anywhere (see D5). Fix: parse the file, then overlay explicitly-passed CLI flags (clap's `ArgMatches::value_source` or `Option<u64>` for `--interval`).
 
-### C5. `--serve` refuses to start unless a provider credential exists (main.rs:163–195) — **resolved** with D6
+### C5. `--serve` refused to start unless a provider credential existed — **resolved** (`873c905`)
 
-`from_config` + `bail!("no providers enabled")` runs *before* the `if cli.serve` branch. The dashboard is documented as "a pure reader; never touches providers", yet it cannot start on a machine that only has the state file (e.g. a display-only box, or after logging out). It also needlessly resolves credentials. Move the serve branch above provider resolution.
+The serve branch now runs before provider resolution and needs no credentials. Verified: `--serve --state-file <f>` serves `/api/state` on a box with no working provider.
 
 ### C6. `render_gauge` angle math is wrong (llmedometer-tray/src/lib.rs:79)
 
@@ -84,7 +87,7 @@ let mut ang = (-dy).atan2(dx).to_radians();
 
 ### C7. Explicitly-configured providers vanish after one auth failure in watch mode (registry.rs:328–333)
 
-`fetch_into` (first render) honors "explicit providers stay visible as degraded" via `prune_auth = auto_detected`. `push_live` (every subsequent cycle) prunes on `Auth` unconditionally and **prints nothing**. Net effect: `--watch` with `kind = "open_ai"` in config shows ChatGPT as degraded on the first screen, then it silently disappears on the second. `live_cycle` then `remove`s it from the store and the state file. Decide one policy (I'd suggest: auto-detected → prune; explicit → keep degraded with the auth note) and apply it in both paths, and log once when a provider is gated.
+`fetch_into` (first render) honors "explicit providers stay visible as degraded" via `prune_auth = auto_detected`. `push_live` (every subsequent cycle) prunes on `Auth` unconditionally and **prints nothing**. Net effect: `--watch` with `kind = "open_ai"` in config shows ChatGPT as degraded on the first screen, then it silently disappears on the second. (The README currently describes the observed behaviour and points here.) `live_cycle` then `remove`s it from the store and the state file. Decide one policy (I'd suggest: auto-detected → prune; explicit → keep degraded with the auth note) and apply it in both paths, and log once when a provider is gated.
 
 ### C8. `render_icon` loads the brand mark from `CARGO_MANIFEST_DIR` at runtime (tray/lib.rs:121)
 
@@ -104,7 +107,7 @@ Tie-break within the same status rank is `headline_value()`, which is `0.0–1.0
 
 ### D1. The provider extension seam is 8 match statements, not 1 file
 
-README §"Extending" promises "~100-line file, no refactor". Today, adding provider X requires edits to: `ProviderCfg` enum (core), `from_config`, a `LiveProvider` impl, `resolve_cfg`, `credential_material`, `provider_id`, `display_name`, `probe`, `auto_detect`, plus `doctor::fix_hint`/`detect_hint`, plus `active::provider_id_for`. The `LiveProvider` trait adds nothing because `resolve_cfg` dispatches on the enum anyway.
+README §"Extending" promises "~100-line file, no refactor". Today, adding provider X requires edits to: `ProviderCfg` enum (core), `from_config`, a `LiveProvider` impl, `resolve_cfg`, `credential_material`, `provider_id`, `display_name`, `probe`, `auto_detect`, `activity_targets`, plus `doctor::fix_hint`/`detect_hint`. The `LiveProvider` trait adds nothing because `resolve_cfg` dispatches on the enum anyway.
 
 **Suggested shape:** one `ProviderKind` trait per provider that owns everything registry.rs currently matches on:
 
@@ -115,6 +118,7 @@ pub trait ProviderKind {
     fn resolve(cfg: &Self::Cfg) -> Result<Resolved, ProviderError>;   // credential material + built Provider
     fn detect_hint() -> &'static str;
     fn auth_fix_hint() -> &'static str;
+    fn activity_hosts() -> &'static [&'static str];   // inference endpoints for the socket signal
 }
 ```
 
@@ -140,9 +144,9 @@ The loop sleeps for the *max* backoff across all providers. An Anthropic 429 (wh
 
 Either wire them (displays branch on capabilities; `Counts` becomes real for the OpenRouter limit window) or delete them. Dead contract is worse than no contract.
 
-### D6. Hermes-specific coupling in a "generic" tool — **resolved**
+### D6. Hermes-specific coupling in a "generic" tool — **resolved** (`873c905`)
 
-Originally `active.rs`/`serve.rs` hard-wired `~/.hermes/state.db` / `session_model_usage`. Replaced by a socket-level activity source (netlink `sock_diag` + `TCP_INFO`, `crates/llmedomed/src/activity.rs`; pure join in `llmedometer-core/src/active.rs`) that works for any harness. `rusqlite` is gone; the watcher writes `active` into the state file and `--serve` is now a pure reader (this also fixed C5). Harness-specific enrichments (exact model, disambiguating CDN hits) can return later as optional sources.
+`active.rs`/`serve.rs` hard-wired `~/.hermes/state.db` / `session_model_usage`, so "active" only ever saw one harness and pulled bundled SQLite into every build. Replaced by the socket-level source (D10 below). `rusqlite` is gone; the watcher writes `active` into the state file; `--serve` is a pure reader. Harness-specific enrichments (exact model, disambiguating CDN hits) can return later as optional sources layered on top.
 
 ### D7. Stale readings carry no age
 
@@ -155,6 +159,18 @@ When a 429 keeps the previous reading, `fetched_at` is old but nothing in the co
 ### D9. `MeterStore::clear()` at startup and the `LiveProvider` trait are vestigial
 
 `store.clear()` on a freshly constructed store is a no-op; `clear()` is otherwise unused. Remove both to reduce surface.
+
+### D10. The socket activity source — what to watch (new code: `llmedomed/src/activity.rs`, `core/src/active.rs`)
+
+The design is right for the stated scope (any harness, no provider cost, local/LAN excluded). Residual issues, none blocking:
+
+- **D10.1 DNS resolution runs on the watch thread.** `Sampler::refresh_peers_if_due` calls `to_socket_addrs` synchronously inside `active_ids`, every 5 min. `getaddrinfo` can block for the resolver timeout (typically 5–30 s) on a flaky network, stalling both the 2 s activity tick and the fetch cycle. Resolve on a helper thread and swap the table atomically, or use a resolver with a timeout.
+- **D10.2 CDN false positives are real for two of four providers.** `chatgpt.com` and `openrouter.ai` resolve to Cloudflare anycast; any other Cloudflare-fronted site on the same edge IP:443 counts as activity. `api.anthropic.com` and `api.deepseek.com` are not shared this way. Mitigations, cheapest first: (a) map the socket inode to the owning PID via `/proc/*/fd` and let the user allow-list process names — this also enables "active: claude, codex" in the dashboard; (b) require two signals, the socket plus a recent change in the provider's own reading; (c) TLS SNI sniffing (needs packet capture; out of scope).
+- **D10.3 Peer table drops entries that DNS stops returning.** Rotating CDN answers mean a long-lived socket opened to an IP that has since aged out of DNS is no longer matched. Keep resolved IPs for a grace period (e.g. 2× the refresh interval) instead of replacing the table wholesale.
+- **D10.4 `dump_sockets` allocates a 64 KiB buffer and opens two netlink sockets per tick.** Fine at 0.5 Hz; reuse them if the tick ever gets faster.
+- **D10.5 Non-Linux is a silent stub.** `active` is always `[]` on macOS/Windows with no warning; `--doctor` should say so. A macOS source could use `proc_pidinfo`/`PROC_PIDLISTFDS`, Windows `GetExtendedTcpTable` — both give peers but not idle times, so the window would have to come from connection age.
+- **D10.6 `own_socket_inodes` excludes only this process.** A second `llmedomed` (say `--once` from a script while the service runs) sees the service's polling sockets as activity for up to 15 s. Usage-endpoint traffic can't be told apart at L4, so the clean fix is for the service to record its own socket inodes in the state file and for other instances to subtract them.
+- **D10.7 Tests touch the live kernel.** `dump_sockets_runs_unprivileged` and `own_sockets_are_excluded` do a real `sock_diag` dump. They pass on any normal Linux user session but fail in a sandbox that blocks `AF_NETLINK` (some CI containers, seccomp). Gate on an env var or `#[ignore]` with a message, and add an offline test that feeds a canned netlink reply through the decode path.
 
 ---
 
@@ -185,12 +201,13 @@ The warning is printed, then `cli.watch` is false so the program prints once and
 
 ### O6. Two id schemes
 
-Provider ids are `openai`/`deepseek`/`openrouter`; config kinds are `open_ai`/`deep_seek`/`open_router` (serde `snake_case` on the enum); `statefile.rs` docs and two tests use `open_ai` as an id. Pick one (I'd rename the enum variants with `#[serde(rename = "openai")]`) so the state file, config, `--doctor`, and `active.rs` agree.
+Provider ids are `openai`/`deepseek`/`openrouter`; config kinds are `open_ai`/`deep_seek`/`open_router` (serde `snake_case` on the enum). The `statefile.rs` docs/tests now use the runtime ids; the config/runtime split remains and is called out in the README. Pick one (I'd rename the enum variants with `#[serde(rename = "openai")]`) so the state file, config and `--doctor` agree.
 
 ### O7. Dependency hygiene
 
 - `Cargo.lock` is gitignored but the workspace ships a binary. Commit it.
-- `tokio`, `zbus`, `ksni`, `futures-*` are in the lock via `tray-icon` and `reqwest`; fine, but the README says "no tokio".
+- `tokio`, `zbus`, `ksni`, `futures-*` are in the lock via `tray-icon` and `reqwest`; fine — the README now says "no async runtime of our own", which is accurate.
+- The netlink crates are declared under `[target.'cfg(target_os = "linux")'.dependencies]` with a stub module elsewhere. Correct, but the stub has never been compiled; add a `cargo check --target aarch64-apple-darwin` once there is CI.
 - `repository = "https://example.invalid/llmedometer"` and the UA `+https://github.com/llmedomed` are placeholders.
 
 ---
@@ -208,7 +225,8 @@ Coverage is real where it exists, but it clusters around the easy parts. Gaps, i
 | `console::render` (the full view), `human_reset`, `bar()` untested | Only `render_mini` is covered. |
 | `registry` tests mutate process env (`HOME`, `OPENROUTER_API_KEY`) | Tests run in parallel threads; `real_cfg_without_credential_resolves_to_none` and `resolve_key_missing_errors` race with each other and with any test that reads a credential file. Inject paths/env through `Cfg` instead of globals (and note `std::env::set_var` becomes `unsafe` in edition 2024). |
 | No test for the OpenRouter `/credits` fallback shape | Would have caught C2. Fixture from the docs. |
-| No end-to-end test of the state-file schema | The dashboard JS and any future waybar reader depend on it; a golden JSON test pins it. |
+| No end-to-end test of the state-file schema | The dashboard JS and any status-bar reader depend on it; a golden JSON test pins it (`active`/`active_window_secs` are now part of that contract). |
+| `core::active` has 14 offline tests; `activity.rs` has 3, two of them live | See D10.7. |
 
 Consider `httpmock`/`wiremock` for provider tests: fixtures for 200/401/429/5xx per provider, run offline.
 
@@ -216,25 +234,21 @@ Consider `httpmock`/`wiremock` for provider tests: fixtures for 200/401/429/5xx 
 
 ## 7. Findings — documentation
 
-The README is a pre-implementation design doc with an "MVP implemented" banner bolted on. Concretely wrong today:
+The README was rewritten against the code at `67501c5` (flags, config schema, state-file schema, provider surfaces, activity signal, architecture, tray). Remaining gaps:
 
-- "polling loop (tokio) … fetches concurrently … `join_all`" — code is sync and serial.
-- "TUI (watch mode): `ratatui`-based … keys r/p/q" — no ratatui; watch is clear-and-reprint.
-- Anthropic "reported only as HTTP response headers… minimal probe call… ~$0.001/call" — code uses `GET /api/oauth/usage`, no probe, no cost. The `~` markers and "we will confirm before implementing" language should become a "what was verified, when" table.
-- Tray: "`tray` crate … XEmbed … will not appear on Wayland" — the code uses `tray-icon` with the `ksni` SNI backend, which is exactly the fix the README says is "the next step".
-- Speculative Rust API block (`async fn fetch`, `Binding`, `Counts`, `SystemTime`) does not match `core`.
-- `open_ai`/`openai` (O6).
-- `--serve`, `--mini`, `--doctor`, `--install`, `--json`, `--state-file`, `LLMEDOMED_STATE_FILE`, `LLMEDOMED_STATE_DB` are not documented at all; `--jsonl`, waybar, and mako are referenced in code comments but do not exist here.
-- "M4", "M5", "Hermes state DB", `~/.cache/llmedomed/{alert_state,rate,icon}.json/png` (present on this machine, written by something outside this repo) — leaked from an external plan.
-- Typo: "descrbed".
-
-Recommendation: split into `README.md` (what it does, install, every flag, config schema, state-file schema, one screenshot of `--doctor`) and `docs/PROVIDERS.md` (per-provider surface, auth source, response fields relied on, verification date, known instabilities — the table the README's roadmap step 1 promised).
+- No `docs/PROVIDERS.md` yet: per-provider response fixtures, the exact fields relied on, and a "verified on" date. The README table is a summary; the fixtures in the provider tests are the real record and should be pointed at.
+- The README notes C3 and C7 as known behaviour. Remove those notes when the bugs are fixed.
+- `Cargo.toml` `repository` and the User-Agent URL are still placeholders (O7).
+- The README's "Adding a provider" list is honest about the ~9 touch points; it should shrink to one when D1 lands.
+- `--doctor` does not explain the non-Linux stub (D10.5).
 
 ---
 
 ## 8. Smaller items
 
 - `truncate()` duplicated in 4 files, `worst()` in 2, `human_reset()` in 2 (console, doctor), `status_label` in 2, the `degraded()` reading builder in 2 (registry, main). Move to core.
+- `main.rs` builds the `Sampler` twice (once for `--doctor`, once for the live path) with the same expression; a `Sampler::from(&cfg, &cli)` would do.
+- `write_state` takes `(store, active, window_ms, path)` — positional args growing with each field. Build the `StateFile` in the caller or pass a struct.
 - `AuthGate` fingerprints with `DefaultHasher` — fine, but `format!("{t}\u{1f}{a}")` for OpenAI could just hash a tuple.
 - `Status::from_severity` maps unknown strings to `Active`; `Unknown` would be more honest and matches the README's rule.
 - `DeepSeek` 402 path builds a reading with no `balance` and `RateLimited`; the console then prints "(no usage windows reported)" in dim, not the red no-data line, because `status != Unknown`. Consider a zero balance.
@@ -252,7 +266,8 @@ Recommendation: split into `README.md` (what it does, install, every flag, confi
 2. **Add the missing tests** for `anthropic::parse_usage`, the live cycle with a scripted stub provider, and an OpenRouter `/credits` fixture — before refactoring, so the refactor is safe.
 3. **Collapse the registry** (D1/D2) into a per-provider descriptor; this also lets `--doctor` respect config (O4) for free.
 4. **Daemon mode + per-provider backoff + stale age** (O1, D4, D7) — these are what make the systemd install pleasant to live with.
-5. **Rewrite the README** against the code, and move the Hermes activity source behind a feature (D6).
-6. Then decide whether `Capabilities`/`Unit`/`Counts` get used or removed (D5), and whether the tray grows beyond one Anthropic icon (D8).
+5. ~~Rewrite the README; replace the Hermes activity source (D6).~~ Done.
+6. **Harden the activity source** (D10.1 DNS off the watch thread, D10.3 grace period, D10.7 test gating) — small changes that remove the ways the new code can misbehave in practice.
+7. Then decide whether `Capabilities`/`Unit`/`Counts` get used or removed (D5), whether the tray grows beyond one Anthropic icon (D8), and whether to add PID/process-name enrichment to the activity signal (D10.2).
 
 Nothing here argues against the architecture. It argues for finishing the contract the architecture promises.
