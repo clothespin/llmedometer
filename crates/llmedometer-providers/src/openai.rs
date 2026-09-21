@@ -16,9 +16,7 @@
 
 use chrono::{DateTime, Utc};
 use llmedometer_core::config::OpenAiCfg;
-use llmedometer_core::meter::{
-    BalanceReading, Capabilities, MeterReading, Status, WindowReading,
-};
+use llmedometer_core::meter::{BalanceReading, Capabilities, MeterReading, Status, WindowReading};
 use llmedometer_core::provider::{FetchContext, Provider, ProviderError};
 
 const DEFAULT_BASE: &str = "https://chatgpt.com";
@@ -47,14 +45,16 @@ impl OpenAiProvider {
 
     /// Resolve the ChatGPT OAuth access token + account id from an explicit
     /// config value, environment variables, or a Codex credentials file.
-    pub fn resolve_creds(
-        cfg: &OpenAiCfg,
-    ) -> Result<(String, String), ProviderError> {
+    pub fn resolve_creds(cfg: &OpenAiCfg) -> Result<(String, String), ProviderError> {
         let token = cfg
             .access_token
             .clone()
             .filter(|t| !t.trim().is_empty())
-            .or_else(|| std::env::var("OPENAI_ACCESS_TOKEN").ok().filter(|t| !t.trim().is_empty()))
+            .or_else(|| {
+                std::env::var("OPENAI_ACCESS_TOKEN")
+                    .ok()
+                    .filter(|t| !t.trim().is_empty())
+            })
             .or_else(|| Self::token_from_creds_file())
             .ok_or_else(|| {
                 ProviderError::Auth(
@@ -69,7 +69,11 @@ impl OpenAiProvider {
             .account_id
             .clone()
             .filter(|t| !t.trim().is_empty())
-            .or_else(|| std::env::var("OPENAI_ACCOUNT_ID").ok().filter(|t| !t.trim().is_empty()))
+            .or_else(|| {
+                std::env::var("OPENAI_ACCOUNT_ID")
+                    .ok()
+                    .filter(|t| !t.trim().is_empty())
+            })
             .or_else(|| Self::account_from_creds_file())
             .ok_or_else(|| {
                 ProviderError::Auth(
@@ -85,7 +89,11 @@ impl OpenAiProvider {
 
     fn creds_path() -> String {
         match dirs::home_dir() {
-            Some(h) => h.join(".codex").join("auth.json").to_string_lossy().into_owned(),
+            Some(h) => h
+                .join(".codex")
+                .join("auth.json")
+                .to_string_lossy()
+                .into_owned(),
             None => ".codex/auth.json".to_string(),
         }
     }
@@ -98,7 +106,9 @@ impl OpenAiProvider {
 
     fn token_from_creds_file() -> Option<String> {
         let v = Self::creds_file()?;
-        v.get("tokens").and_then(|t| t.get("access_token")).and_then(|a| a.as_str())
+        v.get("tokens")
+            .and_then(|t| t.get("access_token"))
+            .and_then(|a| a.as_str())
             .or_else(|| v.get("access_token").and_then(|a| a.as_str()))
             .map(str::to_string)
             .filter(|t| !t.trim().is_empty())
@@ -106,7 +116,9 @@ impl OpenAiProvider {
 
     fn account_from_creds_file() -> Option<String> {
         let v = Self::creds_file()?;
-        v.get("tokens").and_then(|t| t.get("account_id")).and_then(|a| a.as_str())
+        v.get("tokens")
+            .and_then(|t| t.get("account_id"))
+            .and_then(|a| a.as_str())
             .or_else(|| v.get("account_id").and_then(|a| a.as_str()))
             .map(str::to_string)
             .filter(|t| !t.trim().is_empty())
@@ -125,7 +137,10 @@ impl OpenAiProvider {
             .map_err(ProviderError::from)?;
 
         let status = resp.status();
-        if matches!(status, reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN) {
+        if matches!(
+            status,
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+        ) {
             return Err(ProviderError::Auth(
                 "401/403 — access token expired or account id wrong; run `codex login` to \
                  refresh the ChatGPT OAuth token"
@@ -331,7 +346,10 @@ fn window_reset(w: &serde_json::Value) -> Option<DateTime<Utc>> {
 
 /// Parse a dollar string like `"$4.20"` into a plain number.
 fn parse_money(s: &str) -> Option<f64> {
-    let cleaned: String = s.chars().filter(|c| c.is_ascii_digit() || *c == '.').collect();
+    let cleaned: String = s
+        .chars()
+        .filter(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
     cleaned.parse::<f64>().ok()
 }
 
@@ -395,7 +413,10 @@ mod tests {
     fn parses_windows_and_resets() {
         let r = parse_usage(&sample(), "ChatGPT (OpenAI)");
         let labels: Vec<&str> = r.windows.iter().map(|w| w.label.as_str()).collect();
-        assert_eq!(labels, vec!["primary window", "secondary window", "Codex Spark 5-hour"]);
+        assert_eq!(
+            labels,
+            vec!["primary window", "secondary window", "Codex Spark 5-hour"]
+        );
         // Primary is binding and 27%.
         assert!(r.windows[0].is_binding);
         assert!((r.windows[0].used_fraction - 0.27).abs() < 1e-9);

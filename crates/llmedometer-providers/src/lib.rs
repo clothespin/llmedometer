@@ -6,6 +6,7 @@
 
 pub mod anthropic;
 pub mod deepseek;
+pub mod inco;
 pub mod openai;
 pub mod openrouter;
 pub mod registry;

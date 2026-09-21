@@ -5,10 +5,9 @@
 //!   `limit` (credit limit or `null` = unlimited), `limit_remaining` (remaining
 //!   credits, or `null`), `limit_reset` (`"daily"`/`"weekly"`/`"monthly"`/
 //!   `null`), `usage`, `usage_daily`/`weekly`/`monthly`, `is_free_tier`.
-//! * `GET https://openrouter.ai/api/v1/credits` — the account's remaining
-//!   credits (`{"data":{"total_credits":…, "used_credits":…,
-//!   "remaining_credits":…}}`), used as a fallback when the key endpoint
-//!   isn't reachable.
+//! * `GET https://openrouter.ai/api/v1/credits` — the account's credits
+//!   (`{"data":{"total_credits":…, "total_usage":…}}`), used as a fallback
+//!   when the key endpoint isn't reachable.
 //!
 //! When a credit `limit` is set we report a **window** (used = limit −
 //! remaining) so the gauge reads as a fraction; when there's no limit we
@@ -18,9 +17,7 @@
 //! endpoints, so we don't invent one.
 
 use llmedometer_core::config::OpenRouterCfg;
-use llmedometer_core::meter::{
-    BalanceReading, Capabilities, MeterReading, Status, WindowReading,
-};
+use llmedometer_core::meter::{BalanceReading, Capabilities, MeterReading, Status, WindowReading};
 use llmedometer_core::provider::{FetchContext, Provider, ProviderError};
 
 const DEFAULT_BASE: &str = "https://openrouter.ai";
@@ -53,7 +50,9 @@ impl OpenRouterProvider {
             .clone()
             .filter(|t| !t.trim().is_empty())
             .or_else(|| {
-                std::env::var("OPENROUTER_API_KEY").ok().filter(|t| !t.trim().is_empty())
+                std::env::var("OPENROUTER_API_KEY")
+                    .ok()
+                    .filter(|t| !t.trim().is_empty())
             })
             .ok_or_else(|| {
                 ProviderError::Auth(
@@ -80,19 +79,15 @@ impl OpenRouterProvider {
         parse_key(&json, self)
     }
 
+    /// Account-credit fallback: `/credits` reports `total_credits` (the
+    /// amount topped up) and `total_usage`, so the balance is
+    /// `total_credits − total_usage`. A `remaining_credits` field, if the
+    /// API ever provides it, wins outright.
     fn fetch_credits(&self, ctx: &FetchContext) -> Result<MeterReading, ProviderError> {
         let url = format!("{}/api/v1/credits", self.base_url);
         let json = self.get_json(ctx, &url)?;
         let data = json.get("data");
-        let remaining = data
-            .and_then(|d| d.get("remaining_credits"))
-            .and_then(|v| v.as_f64())
-            .or_else(|| data.and_then(|d| d.get("total_credits")).and_then(|v| v.as_f64()))
-            .ok_or_else(|| {
-                ProviderError::Parse(
-                    "/credits returned no remaining/total credits".into(),
-                )
-            })?;
+        let (remaining, topped_up) = parse_credits(data)?;
         Ok(MeterReading {
             provider: "openrouter".into(),
             display_name: self.display_name.clone(),
@@ -101,7 +96,7 @@ impl OpenRouterProvider {
             balance: Some(BalanceReading {
                 total: remaining,
                 granted: None,
-                topped_up: None,
+                topped_up,
                 symbol: "USD".into(),
                 budget: self.budget_usd,
             }),
@@ -126,11 +121,7 @@ impl OpenRouterProvider {
     }
 
     /// GET a JSON endpoint, mapping auth/429/HTTP errors onto `ProviderError`.
-    fn get_json(
-        &self,
-        ctx: &FetchContext,
-        url: &str,
-    ) -> Result<serde_json::Value, ProviderError> {
+    fn get_json(&self, ctx: &FetchContext, url: &str) -> Result<serde_json::Value, ProviderError> {
         let resp = ctx
             .client
             .get(url)
@@ -140,7 +131,10 @@ impl OpenRouterProvider {
             .send()
             .map_err(ProviderError::from)?;
         let status = resp.status();
-        if matches!(status, reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN) {
+        if matches!(
+            status,
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+        ) {
             return Err(ProviderError::Auth(
                 "401/403 — OpenRouter API key is missing or invalid".into(),
             ));
@@ -185,7 +179,10 @@ impl Provider for OpenRouterProvider {
 ///
 /// A set credit limit becomes a binding window (used = limit − remaining).
 /// Otherwise a remaining-credits balance is reported (denominator optional).
-fn parse_key(json: &serde_json::Value, prov: &OpenRouterProvider) -> Result<MeterReading, ProviderError> {
+fn parse_key(
+    json: &serde_json::Value,
+    prov: &OpenRouterProvider,
+) -> Result<MeterReading, ProviderError> {
     let data = json.get("data");
     let limit = data.and_then(|d| d.get("limit")).and_then(|v| v.as_f64());
     let remaining = data
@@ -266,6 +263,28 @@ fn truncate(s: &str, n: usize) -> String {
     }
 }
 
+/// Parse the `/credits` `data` object into `(balance, topped_up)`.
+///
+/// The live schema is `{"total_credits":…, "total_usage":…}` — `total_credits`
+/// is the topped-up amount, so the balance is `total − used` (floored at
+/// zero). A `remaining_credits` field, if the API ever returns one, wins
+/// outright.
+fn parse_credits(data: Option<&serde_json::Value>) -> Result<(f64, Option<f64>), ProviderError> {
+    let data = data.ok_or_else(|| ProviderError::Parse("/credits returned no data".into()))?;
+    if let Some(r) = data.get("remaining_credits").and_then(|v| v.as_f64()) {
+        return Ok((r, data.get("total_credits").and_then(|v| v.as_f64())));
+    }
+    let total = data
+        .get("total_credits")
+        .and_then(|v| v.as_f64())
+        .ok_or_else(|| ProviderError::Parse("/credits returned no credit fields".into()))?;
+    let used = data
+        .get("total_usage")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    Ok(((total - used).max(0.0), Some(total)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,7 +321,8 @@ mod tests {
 
     #[test]
     fn no_limit_with_remaining_no_budget() {
-        let v = payload(serde_json::json!({ "limit": null, "limit_remaining": 12.0, "usage": 40.0 }));
+        let v =
+            payload(serde_json::json!({ "limit": null, "limit_remaining": 12.0, "usage": 40.0 }));
         let r = parse_key(&v, &prov(None)).unwrap();
         assert!(r.windows.is_empty());
         let b = r.balance.expect("expected balance");
@@ -314,7 +334,8 @@ mod tests {
 
     #[test]
     fn no_limit_with_remaining_carries_budget() {
-        let v = payload(serde_json::json!({ "limit": null, "limit_remaining": 12.0, "usage": 40.0 }));
+        let v =
+            payload(serde_json::json!({ "limit": null, "limit_remaining": 12.0, "usage": 40.0 }));
         let r = parse_key(&v, &prov(Some(60.0))).unwrap();
         let b = r.balance.expect("expected balance");
         assert!((b.budget.unwrap() - 60.0).abs() < 1e-9);
@@ -331,14 +352,16 @@ mod tests {
 
     #[test]
     fn near_limit_is_warning() {
-        let v = payload(serde_json::json!({ "limit": 100.0, "limit_remaining": 10.0, "usage": 90.0 }));
+        let v =
+            payload(serde_json::json!({ "limit": 100.0, "limit_remaining": 10.0, "usage": 90.0 }));
         let r = parse_key(&v, &prov(None)).unwrap();
         assert_eq!(r.status, Status::Warning);
     }
 
     #[test]
     fn exhausted_limit_is_ratelimited() {
-        let v = payload(serde_json::json!({ "limit": 100.0, "limit_remaining": 0.0, "usage": 100.0 }));
+        let v =
+            payload(serde_json::json!({ "limit": 100.0, "limit_remaining": 0.0, "usage": 100.0 }));
         let r = parse_key(&v, &prov(None)).unwrap();
         assert_eq!(r.status, Status::RateLimited);
     }
@@ -347,6 +370,43 @@ mod tests {
     fn nothing_useful_is_parse_error() {
         let v = payload(serde_json::json!({ "label": "x" }));
         assert!(parse_key(&v, &prov(None)).is_err());
+    }
+
+    #[test]
+    fn credits_fallback_subtracts_usage_from_total() {
+        // `/credits` shape: `total_credits` is the topped-up amount,
+        // `total_usage` is spent — balance is the difference.
+        let data = serde_json::json!({ "total_credits": 50.0, "total_usage": 8.19 });
+        let (balance, topped) = parse_credits(Some(&data)).unwrap();
+        assert!((balance - 41.81).abs() < 1e-9);
+        assert!((topped.unwrap() - 50.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn credits_fallback_missing_usage_is_full_total() {
+        let data = serde_json::json!({ "total_credits": 50.0 });
+        let (balance, _) = parse_credits(Some(&data)).unwrap();
+        assert!((balance - 50.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn credits_fallback_never_negative() {
+        let data = serde_json::json!({ "total_credits": 5.0, "total_usage": 50.0 });
+        let (balance, _) = parse_credits(Some(&data)).unwrap();
+        assert_eq!(balance, 0.0);
+    }
+
+    #[test]
+    fn credits_explicit_remaining_wins() {
+        let data = serde_json::json!({ "remaining_credits": 12.0, "total_credits": 50.0 });
+        let (balance, _) = parse_credits(Some(&data)).unwrap();
+        assert!((balance - 12.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn credits_no_fields_is_parse_error() {
+        assert!(parse_credits(Some(&serde_json::json!({ "label": "x" }))).is_err());
+        assert!(parse_credits(None).is_err());
     }
 
     #[test]
@@ -365,4 +425,3 @@ mod tests {
         assert!(OpenRouterProvider::resolve_key(&cfg).is_err());
     }
 }
-

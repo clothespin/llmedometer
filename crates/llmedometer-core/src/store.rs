@@ -45,8 +45,13 @@ impl MeterStore {
 
     /// A snapshot of all readings, sorted by provider id for stable rendering.
     pub fn snapshot(&self) -> Vec<MeterReading> {
-        let mut v: Vec<MeterReading> =
-            self.inner.read().expect("store poisoned").values().cloned().collect();
+        let mut v: Vec<MeterReading> = self
+            .inner
+            .read()
+            .expect("store poisoned")
+            .values()
+            .cloned()
+            .collect();
         v.sort_by(|a, b| a.provider.cmp(&b.provider));
         v
     }

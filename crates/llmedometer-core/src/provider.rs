@@ -25,6 +25,10 @@ impl FetchContext {
     pub fn new(user_agent: String) -> anyhow::Result<Self> {
         let client = reqwest::blocking::Client::builder()
             .user_agent(user_agent.clone())
+            // Never pool idle connections: between poll cycles the daemon
+            // must not hold a standing keep-alive socket to a provider host
+            // (it would masquerade as user traffic in `ss` output).
+            .pool_max_idle_per_host(0)
             .connect_timeout(std::time::Duration::from_secs(5))
             .timeout(std::time::Duration::from_secs(15))
             .build()?;

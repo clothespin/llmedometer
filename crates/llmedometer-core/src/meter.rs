@@ -36,9 +36,7 @@ impl Status {
         match s.to_ascii_lowercase().as_str() {
             "normal" | "active" | "allowed" => Self::Active,
             "warning" | "allowed_warning" | "near_limit" => Self::Warning,
-            "rejected" | "rate_limited" | "rate_limit" | "over" | "exceeded" => {
-                Self::RateLimited
-            }
+            "rejected" | "rate_limited" | "rate_limit" | "over" | "exceeded" => Self::RateLimited,
             _ => Self::Active,
         }
     }
@@ -163,11 +161,10 @@ impl MeterReading {
     /// The most-consumed window, if any — the number a gauge should lead with.
     pub fn headline_window(&self) -> Option<&WindowReading> {
         // Prefer the provider-flagged binding window, else the largest.
-        self.windows.iter().find(|w| w.is_binding)
-            .or_else(|| {
-                self.windows
-                    .iter()
-                    .max_by(|a, b| a.used_fraction.total_cmp(&b.used_fraction))
-            })
+        self.windows.iter().find(|w| w.is_binding).or_else(|| {
+            self.windows
+                .iter()
+                .max_by(|a, b| a.used_fraction.total_cmp(&b.used_fraction))
+        })
     }
 }

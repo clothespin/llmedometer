@@ -96,7 +96,11 @@ pub struct DeepSeekCfg {
 }
 impl Default for DeepSeekCfg {
     fn default() -> Self {
-        Self { api_key: None, budget_usd: None, base_url: None }
+        Self {
+            api_key: None,
+            budget_usd: None,
+            base_url: None,
+        }
     }
 }
 
@@ -113,7 +117,35 @@ pub struct OpenRouterCfg {
 }
 impl Default for OpenRouterCfg {
     fn default() -> Self {
-        Self { api_key: None, base_url: None, budget_usd: None }
+        Self {
+            api_key: None,
+            base_url: None,
+            budget_usd: None,
+        }
+    }
+}
+
+/// Inco (inco.ai) configuration.
+///
+/// Inco is an inference provider (OpenAI- and Anthropic-compatible) with **no
+/// usage/billing endpoint**: the account balance only exists on the dashboard,
+/// behind an account cookie, not the API key. The meter therefore probes the
+/// free `GET {base}/v1/models` endpoint and reads the account state from the
+/// HTTP status (`200` active, `401` bad key, `402` empty balance, `429`
+/// rate-limited, `5xx` upstream) — it never invents a balance number.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IncoCfg {
+    pub api_key: Option<String>,
+    /// Base URL override (default `https://api.inco.ai`).
+    pub base_url: Option<String>,
+}
+impl Default for IncoCfg {
+    fn default() -> Self {
+        Self {
+            api_key: None,
+            base_url: None,
+        }
     }
 }
 
@@ -125,6 +157,7 @@ pub enum ProviderCfg {
     OpenAi(OpenAiCfg),
     DeepSeek(DeepSeekCfg),
     OpenRouter(OpenRouterCfg),
+    Inco(IncoCfg),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

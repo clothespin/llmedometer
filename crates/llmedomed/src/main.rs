@@ -24,7 +24,7 @@ mod activity;
 /// Non-Linux stub: no socket-level activity source; `active` is always empty.
 #[cfg(not(target_os = "linux"))]
 mod activity {
-    pub const DEFAULT_WINDOW_MS: u64 = 15_000;
+    pub const DEFAULT_WINDOW_MS: u64 = 30_000;
     pub struct Sampler {
         pub window_ms: u64,
     }
@@ -35,11 +35,26 @@ mod activity {
         pub fn active_ids(&mut self) -> std::collections::BTreeSet<String> {
             Default::default()
         }
+        pub fn active_order(&mut self) -> Vec<String> {
+            Vec::new()
+        }
     }
 }
 mod doctor;
 mod install;
 mod serve;
+// Waybar assets: pure embedded data (icon frames and the two drop-in snippets).
+// No GUI dependency, so it is built in every configuration — `--install --waybar`
+// must work in the default (non-tray) build, not only when `--features tray`.
+mod assets;
+// The waybar integration's read-side, in Rust (no Python interpreter): the
+// status-bar JSON module, the activity-light blink poller, and the mako alert
+// oneshot. All are pure readers of the shared state file and make no provider
+// API calls of their own, so they need no config or credentials.
+mod state_load;
+mod waybar_alert;
+mod waybar_bar;
+mod waybar_rate;
 
 /// How often the watch loop samples socket activity between provider fetches.
 /// Cheap (one netlink dump), so it can be far faster than the fetch interval.
@@ -127,38 +142,127 @@ struct Cli {
     #[arg(long, default_value_t = DEFAULT_SERVE_PORT)]
     port: u16,
 
-    /// Install a systemd *user* service for the watch daemon, then enable and
-    /// start it (so the meter runs without a hand-written unit file). Writes
-    /// `~/.config/systemd/user/llmedomed.service`, `daemon-reload`s, and runs
-    /// `enable --now`. Independent of provider config: the daemon auto-detects
-    /// its providers at start.
+    /// Install the systemd *user* service(s) so the meter survives a logout
+    /// and starts back up without a hand-written unit. The watch daemon
+    /// (`--watch`, which owns the shared state file) is always installed.
+    /// Add `--waybar` for the waybar integration (activity-light poller, mako
+    /// alert timer, bar scripts/icons) and/or `--tray` for the system-tray
+    /// gauge unit (requires the `tray` build feature). Independent of provider
+    /// config: the daemon auto-detects its providers at start.
     #[arg(
         long,
         conflicts_with = "once",
         conflicts_with = "json",
         conflicts_with = "serve",
-        conflicts_with = "tray",
         conflicts_with = "doctor"
     )]
     install: bool,
 
-    /// Do not start the service after installing it (create + enable only).
+    /// Do not start the service(s) after installing them (create + enable only).
     #[arg(long, requires = "install")]
     no_start: bool,
 
-    /// Unit file name for `--install` (default `llmedomed.service`).
+    /// Unit file name for the watch daemon (default `llmedomed.service`).
     #[arg(long, default_value = "llmedomed.service", requires = "install")]
     unit_name: String,
+
+    /// Also install the waybar integration: the `llmedo-rate` activity-light
+    /// poller, the `llmedo-alert` mako oneshot + timer, and the waybar
+    /// scripts/icons and bar snippets copied into `~/.config/waybar/`.
+    #[arg(long, requires = "install")]
+    waybar: bool,
+
+    /// The waybar status-bar module: read the shared state file and print one
+    /// line of waybar JSON (no provider calls). This is what waybar's
+    /// `custom/llmedomed` module `exec`s on its interval. Pure reader; no
+    /// config or credentials needed.
+    #[arg(long, conflicts_with = "json", conflicts_with = "doctor")]
+    bar: bool,
+
+    /// The activity-light blink poller (a.k.a. the old `llmedo_rate.py --watch`):
+    /// a resident loop that reads the daemon's `active` set, drives the
+    /// blink, publishes `icon.png`, and signals waybar only when the frame
+    /// changes. Continuous process; runs until killed.
+    #[arg(
+        long,
+        conflicts_with = "once",
+        conflicts_with = "json",
+        conflicts_with = "doctor"
+    )]
+    rate: bool,
+
+    /// One activity-light tick (a.k.a. the old `llmedo_rate.py` one-shot mode):
+    /// read the state file and the sidecar, run exactly one `compute`, write
+    /// the sidecar back, and print the result. No icon publishing, no
+    /// waybar signal, no loop — for scripts and tests that want the blink
+    /// state machine without the resident process.
+    #[arg(long, conflicts_with = "watch", conflicts_with = "rate")]
+    rate_step: bool,
+
+    /// The mako alert oneshot (a.k.a. the old `llmedo_alert.py`): compare the
+    /// state file against the alert sidecar, fire any edge notifications, and
+    /// write the updated sidecar. Runs once and exits 0 (alerting is
+    /// best-effort).
+    #[arg(
+        long,
+        conflicts_with = "watch",
+        conflicts_with = "json",
+        conflicts_with = "doctor"
+    )]
+    alert: bool,
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    // Install mode: create + enable + start the systemd user service. This is
-    // independent of provider config (the daemon auto-detects its providers at
-    // start), so it runs before any config/provider resolution and exits here.
+    // Install mode: create + enable (+ start) the systemd user service(s). This
+    // is independent of provider config (the daemon auto-detects its providers
+    // at start), so it runs before any config/provider resolution and exits
+    // here. `--waybar` adds the waybar units + assets; `--tray` adds the SNI
+    // gauge unit (needs the `tray` build feature).
     if cli.install {
-        return install::run(&cli.unit_name, !cli.no_start);
+        let opts = install::InstallOpts {
+            unit_name: cli.unit_name.clone(),
+            no_start: cli.no_start,
+            waybar: cli.waybar,
+            tray: cli.tray,
+        };
+        return install::run(&opts);
+    }
+
+    // The waybar read-side modes. All are pure readers of the shared state
+    // file (no config, no credentials, no provider calls), so they run before
+    // any provider resolution. `--bar` prints one line of waybar JSON and
+    // exits; `--rate` runs the blink loop until killed; `--alert` runs one
+    // edge-check tick and exits 0.
+    if cli.bar {
+        println!("{}", waybar_bar::render());
+        return Ok(());
+    }
+    if cli.rate {
+        waybar_rate::watch();
+        return Ok(());
+    }
+    if cli.rate_step {
+        let prev = waybar_rate::load_sidecar();
+        // `now` is the wall clock; the env override exists so the differential
+        // test can drive a deterministic timeline.
+        let now = std::env::var("LLMEDOMED_NOW")
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or_else(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(0.0)
+            });
+        let out = waybar_rate::compute(prev.as_ref(), now);
+        waybar_rate::write_sidecar(&out);
+        println!("{}", out);
+        return Ok(());
+    }
+    if cli.alert {
+        return waybar_alert::check();
     }
 
     let (mut cfg, auto_detected) = load_config(cli.config.as_deref(), cli.interval)?;
@@ -184,7 +288,10 @@ fn main() -> Result<()> {
             (cli.active_window.max(0.0) * 1000.0) as u64,
         );
         println!();
-        println!("{}", doctor::render_activity(&sampler.peer_ips(), &sampler.active_ids(), color));
+        println!(
+            "{}",
+            doctor::render_activity(&sampler.peer_ips(), &sampler.active_ids(), color)
+        );
         // Exit non-zero when nothing is working, so scripts can detect it.
         let any_working = probes.iter().any(|p| matches!(p.fetch, Some(Ok(_))));
         return if any_working {
@@ -288,7 +395,7 @@ fn main() -> Result<()> {
     // live path so credentials re-resolve every cycle.
     store.clear();
     fetch_into(&providers, &ctx, &store, &mut backoff, auto_detected);
-    let mut active = sampler.active_ids();
+    let mut active = sampler.active_order();
     write_state(&store, &active, sampler.window_ms, &state_path);
     print_view(&store, opts, cli.mini, false);
 
@@ -325,7 +432,7 @@ fn main() -> Result<()> {
                 break;
             }
             std::thread::sleep(remaining.min(ACTIVITY_TICK));
-            let now_active = sampler.active_ids();
+            let now_active = sampler.active_order();
             if now_active != active {
                 active = now_active;
                 write_state(&store, &active, sampler.window_ms, &state_path);
@@ -334,7 +441,7 @@ fn main() -> Result<()> {
         // Live cycle: re-resolve credentials + fetch, so token refreshes and
         // logins/logouts are picked up every interval.
         live_cycle(&cfg, auto_detected, &ctx, &store, &mut backoff, &mut gate);
-        active = sampler.active_ids();
+        active = sampler.active_order();
         // Publish the snapshot for the lightweight readers (`--serve`,
         // scripts) — they read this file, no network.
         write_state(&store, &active, sampler.window_ms, &state_path);
@@ -534,20 +641,16 @@ fn term_width() -> usize {
         .unwrap_or(80)
 }
 
-/// Persist the current store plus the active set to the shared state file.
+/// Persist the current store plus the active list to the shared state file.
+/// `active` is already ordered by most-recent activity; that order is
+/// preserved so readers' `active[0]` is the provider in use right now.
 /// Non-fatal: a failed write (permissions, full disk) should never crash the
 /// meter, so it degrades to a stderr warning. Readers will just see the
 /// last-good file.
-fn write_state(
-    store: &MeterStore,
-    active: &std::collections::BTreeSet<String>,
-    window_ms: u64,
-    path: &std::path::Path,
-) {
-    let active: Vec<String> = active.iter().cloned().collect();
+fn write_state(store: &MeterStore, active: &[String], window_ms: u64, path: &std::path::Path) {
     let window_secs = window_ms as f64 / 1000.0;
     if let Err(e) =
-        llmedometer_core::statefile::write_atomic(&store.snapshot(), &active, window_secs, path)
+        llmedometer_core::statefile::write_atomic(&store.snapshot(), active, window_secs, path)
     {
         eprintln!("llmedomed: state file write failed: {e}");
     }

@@ -21,17 +21,18 @@
 //! logout disappears on its own.
 
 use llmedometer_core::config::{
-    AnthropicCfg, Config, DeepSeekCfg, OpenAiCfg, OpenRouterCfg, ProviderCfg,
+    AnthropicCfg, Config, DeepSeekCfg, IncoCfg, OpenAiCfg, OpenRouterCfg, ProviderCfg,
 };
 use llmedometer_core::meter::MeterReading;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use llmedometer_core::provider::{FetchContext, Provider, ProviderError};
 use crate::anthropic::AnthropicProvider;
 use crate::deepseek::DeepSeekProvider;
+use crate::inco::IncoProvider;
 use crate::openai::OpenAiProvider;
 use crate::openrouter::OpenRouterProvider;
+use llmedometer_core::provider::{FetchContext, Provider, ProviderError};
 
 /// A named provider, ready to `fetch`. Credentials are already resolved and
 /// baked in — correct for one-shot runs, but *not* for long-running modes (see
@@ -134,6 +135,21 @@ impl LiveProvider for OpenRouterCfg {
         }
     }
 }
+impl LiveProvider for IncoCfg {
+    fn resolve(&self) -> Option<Box<dyn Provider>> {
+        match IncoProvider::resolve_key(self) {
+            Ok(k) => Some(Box::new(IncoProvider::new(
+                k,
+                self.base_url.clone(),
+                Some("Inco".to_string()),
+            ))),
+            Err(e) => {
+                eprintln!("llmedomed: Inco: {e}");
+                None
+            }
+        }
+    }
+}
 
 /// Build the explicit configured providers, resolving credentials **once**
 /// (startup semantics). Providers that can't be authenticated are skipped with
@@ -209,6 +225,19 @@ pub fn from_config(cfg: &Config) -> Vec<NamedProvider> {
                     eprintln!("llmedometer: skipping OpenRouter — {e}");
                 }
             },
+            ProviderCfg::Inco(icfg) => match IncoProvider::resolve_key(icfg) {
+                Ok(key) => {
+                    let prov =
+                        IncoProvider::new(key, icfg.base_url.clone(), Some("Inco".to_string()));
+                    out.push(NamedProvider {
+                        id: prov.id().to_string(),
+                        provider: Box::new(prov),
+                    });
+                }
+                Err(e) => {
+                    eprintln!("llmedometer: skipping Inco — {e}");
+                }
+            },
         }
     }
     out
@@ -257,6 +286,7 @@ fn resolve_cfg(p: &ProviderCfg) -> Option<Box<dyn Provider>> {
         ProviderCfg::OpenAi(ocfg) => ocfg.resolve(),
         ProviderCfg::DeepSeek(dcfg) => dcfg.resolve(),
         ProviderCfg::OpenRouter(ocfg) => ocfg.resolve(),
+        ProviderCfg::Inco(icfg) => icfg.resolve(),
     }
 }
 
@@ -281,6 +311,10 @@ fn credential_material(p: &ProviderCfg) -> Option<String> {
             Err(_) => None,
         },
         ProviderCfg::OpenRouter(ocfg) => match OpenRouterProvider::resolve_key(ocfg) {
+            Ok(k) => Some(k),
+            Err(_) => None,
+        },
+        ProviderCfg::Inco(icfg) => match IncoProvider::resolve_key(icfg) {
             Ok(k) => Some(k),
             Err(_) => None,
         },
@@ -357,6 +391,7 @@ pub fn activity_targets(cfg: &Config) -> Vec<(String, String, u16)> {
             ),
             ProviderCfg::DeepSeek(c) => (&["https://api.deepseek.com"], &c.base_url),
             ProviderCfg::OpenRouter(c) => (&["https://openrouter.ai"], &c.base_url),
+            ProviderCfg::Inco(c) => (&["https://api.inco.ai"], &c.base_url),
         };
         for url in defaults.iter().copied().chain(base.as_deref()) {
             if let Some((host, port)) = llmedometer_core::active::host_port_of(url) {
@@ -377,6 +412,7 @@ fn provider_id(p: &ProviderCfg) -> String {
         ProviderCfg::OpenAi(_) => "openai".to_string(),
         ProviderCfg::DeepSeek(_) => "deepseek".to_string(),
         ProviderCfg::OpenRouter(_) => "openrouter".to_string(),
+        ProviderCfg::Inco(_) => "inco".to_string(),
     }
 }
 
@@ -447,6 +483,7 @@ fn display_name(p: &ProviderCfg) -> String {
         ProviderCfg::OpenAi(_) => "ChatGPT (OpenAI)".to_string(),
         ProviderCfg::DeepSeek(_) => "DeepSeek".to_string(),
         ProviderCfg::OpenRouter(_) => "OpenRouter".to_string(),
+        ProviderCfg::Inco(_) => "Inco".to_string(),
     }
 }
 
@@ -518,13 +555,8 @@ pub fn probe(ctx: &FetchContext) -> Vec<Probe> {
             cred_resolved: true,
             cred_error: None,
             fetch: Some(
-                OpenAiProvider::new(
-                    token,
-                    account,
-                    None,
-                    Some("ChatGPT (OpenAI)".to_string()),
-                )
-                .fetch(ctx),
+                OpenAiProvider::new(token, account, None, Some("ChatGPT (OpenAI)".to_string()))
+                    .fetch(ctx),
             ),
         }),
         Err(e) => out.push(Probe {
@@ -571,6 +603,22 @@ pub fn probe(ctx: &FetchContext) -> Vec<Probe> {
             fetch: None,
         }),
     }
+    match IncoProvider::resolve_key(&IncoCfg::default()) {
+        Ok(key) => out.push(Probe {
+            id: "inco",
+            display_name: "Inco",
+            cred_resolved: true,
+            cred_error: None,
+            fetch: Some(IncoProvider::new(key, None, Some("Inco".to_string())).fetch(ctx)),
+        }),
+        Err(e) => out.push(Probe {
+            id: "inco",
+            display_name: "Inco",
+            cred_resolved: false,
+            cred_error: Some(e.to_string()),
+            fetch: None,
+        }),
+    }
     out
 }
 
@@ -596,13 +644,19 @@ pub fn auto_detect() -> Vec<ProviderCfg> {
         Ok(_) => out.push(ProviderCfg::OpenRouter(OpenRouterCfg::default())),
         Err(_) => {}
     }
+    match IncoProvider::resolve_key(&IncoCfg::default()) {
+        Ok(_) => out.push(ProviderCfg::Inco(IncoCfg::default())),
+        Err(_) => {}
+    }
     out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use llmedometer_core::config::{AnthropicCfg, Config, DeepSeekCfg, OpenAiCfg, OpenRouterCfg};
+    use llmedometer_core::config::{
+        AnthropicCfg, Config, DeepSeekCfg, IncoCfg, OpenAiCfg, OpenRouterCfg,
+    };
     use llmedometer_core::provider::Provider;
 
     /// A stub provider that reports a fixed id/name and always succeeds — used
@@ -677,16 +731,34 @@ mod tests {
         std::env::remove_var("OPENAI_ACCOUNT_ID");
         std::env::remove_var("DEEPSEEK_API_KEY");
         std::env::remove_var("OPENROUTER_API_KEY");
+        std::env::remove_var("INCO_API_KEY");
 
         let anthropic = AnthropicCfg::default();
         let openai = OpenAiCfg::default();
         let deepseek = DeepSeekCfg::default();
         let openrouter = OpenRouterCfg::default();
+        let inco = IncoCfg::default();
 
-        assert!(anthropic.resolve().is_none(), "Anthropic should not resolve without credentials");
-        assert!(openai.resolve().is_none(), "OpenAI should not resolve without credentials");
-        assert!(deepseek.resolve().is_none(), "DeepSeek should not resolve without credentials");
-        assert!(openrouter.resolve().is_none(), "OpenRouter should not resolve without credentials");
+        assert!(
+            anthropic.resolve().is_none(),
+            "Anthropic should not resolve without credentials"
+        );
+        assert!(
+            openai.resolve().is_none(),
+            "OpenAI should not resolve without credentials"
+        );
+        assert!(
+            deepseek.resolve().is_none(),
+            "DeepSeek should not resolve without credentials"
+        );
+        assert!(
+            openrouter.resolve().is_none(),
+            "OpenRouter should not resolve without credentials"
+        );
+        assert!(
+            inco.resolve().is_none(),
+            "Inco should not resolve without credentials"
+        );
     }
 
     /// With a credential present in config, `resolve()` must hand back a
@@ -710,6 +782,15 @@ mod tests {
             deepseek.resolve().is_some(),
             "an explicit api_key must resolve to a provider"
         );
+
+        let inco = IncoCfg {
+            api_key: Some("inco-test".to_string()),
+            ..Default::default()
+        };
+        assert!(
+            inco.resolve().is_some(),
+            "an explicit api_key must resolve to a provider"
+        );
     }
 
     /// `provider_id` maps each config variant to its stable id.
@@ -719,7 +800,10 @@ mod tests {
             provider_id(&ProviderCfg::Anthropic(AnthropicCfg::default())),
             "anthropic"
         );
-        assert_eq!(provider_id(&ProviderCfg::OpenAi(OpenAiCfg::default())), "openai");
+        assert_eq!(
+            provider_id(&ProviderCfg::OpenAi(OpenAiCfg::default())),
+            "openai"
+        );
         assert_eq!(
             provider_id(&ProviderCfg::DeepSeek(DeepSeekCfg::default())),
             "deepseek"
@@ -728,6 +812,7 @@ mod tests {
             provider_id(&ProviderCfg::OpenRouter(OpenRouterCfg::default())),
             "openrouter"
         );
+        assert_eq!(provider_id(&ProviderCfg::Inco(IncoCfg::default())), "inco");
     }
 
     /// `degraded` produces a `status: Unknown` reading that names the error, so
@@ -755,8 +840,11 @@ mod tests {
         let cfg = Config::default();
         // No FetchContext network call is made because there are no providers.
         let mut gate = AuthGate::new();
-        let results =
-            live_readings(&cfg, &FetchContext::new("test".to_string()).unwrap(), &mut gate);
+        let results = live_readings(
+            &cfg,
+            &FetchContext::new("test".to_string()).unwrap(),
+            &mut gate,
+        );
         assert!(results.is_empty(), "no configured providers → no readings");
     }
 
@@ -777,7 +865,10 @@ mod tests {
         assert!(!g.blocked("anthropic", "fp-A"), "block is per-provider");
 
         // …but a different (refreshed) credential lifts the block.
-        assert!(!g.blocked("openai", "fp-B"), "changed credential → not blocked");
+        assert!(
+            !g.blocked("openai", "fp-B"),
+            "changed credential → not blocked"
+        );
 
         // A successful fetch clears the block even for the same fingerprint.
         g.record_auth_failure("openai", "fp-A");
@@ -804,10 +895,21 @@ mod activity_tests {
             ],
         };
         let t = activity_targets(&cfg);
-        assert!(t.contains(&("anthropic".into(), "api.anthropic.com".into(), 443)));
-        assert!(t.contains(&("anthropic".into(), "proxy.example".into(), 8443)));
-        assert!(t.contains(&("openai".into(), "chatgpt.com".into(), 443)));
-        assert!(t.contains(&("openai".into(), "api.openai.com".into(), 443)));
+        assert!(t.contains(&(("anthropic".into(), "api.anthropic.com".into(), 443))));
+        assert!(t.contains(&(("anthropic".into(), "proxy.example".into(), 8443))));
+        assert!(t.contains(&(("openai".into(), "chatgpt.com".into(), 443))));
+        assert!(t.contains(&(("openai".into(), "api.openai.com".into(), 443))));
         assert_eq!(t.len(), 4);
+    }
+
+    #[test]
+    fn activity_targets_include_inco_default_host() {
+        let cfg = Config {
+            general: Default::default(),
+            providers: vec![ProviderCfg::Inco(IncoCfg::default())],
+        };
+        let t = activity_targets(&cfg);
+        assert!(t.contains(&(("inco".into(), "api.inco.ai".into(), 443))));
+        assert_eq!(t.len(), 1);
     }
 }

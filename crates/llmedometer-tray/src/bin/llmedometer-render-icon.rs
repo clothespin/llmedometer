@@ -27,7 +27,8 @@ fn main() -> anyhow::Result<()> {
     img.save("/tmp/tray_icon.png")?;
     println!(
         "saved /tmp/tray_icon.png ({}x{})",
-        llmedometer_tray::ICON_SIZE, llmedometer_tray::ICON_SIZE
+        llmedometer_tray::ICON_SIZE,
+        llmedometer_tray::ICON_SIZE
     );
     Ok(())
 }

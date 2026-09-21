@@ -78,7 +78,7 @@ The core model never invents a number the provider didn't send. Each provider re
 | `--doctor` | Diagnose every known provider (working / detected-but-failing / not detected, with fix hints) and show the activity-signal endpoints. |
 | `--no-color` | Disable ANSI colour. Colour is also disabled when stdout is not a TTY or `NO_COLOR` is set. (The flag itself is currently a no-op — REVIEW C3; use `NO_COLOR=1`.) |
 | `--state-file <path>` | Where the snapshot is written (default `~/.cache/llmedomed/latest.json`; env `LLMEDOMED_STATE_FILE`). |
-| `--active-window <secs>` | Recency window for the activity signal (default 15). |
+| `--active-window <secs>` | Recency window for the activity signal (default 30). |
 | `--serve` | Serve the web dashboard; never touches providers. `--bind` (default `127.0.0.1`), `--port` (default `47842`). |
 | `--tray` | System-tray gauge (needs the `tray` feature). Implies continuous watch. |
 | `--install` | Write, enable and start a systemd *user* unit running `--watch`. `--no-start`, `--unit-name`. |
@@ -107,7 +107,7 @@ The core model never invents a number the provider didn't send. Each provider re
   "headline": "anthropic",
   "degraded": 0,
   "active": ["anthropic"],
-  "active_window_secs": 15.0
+  "active_window_secs": 30.0
 }
 ```
 

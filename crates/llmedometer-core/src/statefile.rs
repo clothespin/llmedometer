@@ -92,7 +92,8 @@ pub struct StateFile {
     pub degraded: usize,
     /// Provider ids with socket-level activity inside `active_window_secs`
     /// of `generated_at` — something on this machine was talking to that
-    /// provider's endpoint just now (see `crate::active`). Sorted.
+    /// provider's endpoint just now (see `crate::active`). Ordered by
+    /// most-recent activity, so `active[0]` is the provider in use right now.
     pub active: Vec<String>,
     /// The recency window (seconds) behind `active`.
     pub active_window_secs: f64,
@@ -153,9 +154,15 @@ pub fn build(readings: &[MeterReading], active: &[String], active_window_secs: f
         })
         .map(|p| p.id.clone());
 
-    let mut active: Vec<String> = active.to_vec();
-    active.sort();
-    active.dedup();
+    // Preserve the caller's order: `active` is already ordered by
+    // most-recent socket activity, and `active[0]` must stay the provider in
+    // use right now.
+    let mut seen: std::collections::BTreeSet<&String> = std::collections::BTreeSet::new();
+    let active: Vec<String> = active
+        .iter()
+        .filter(|id| seen.insert(id))
+        .cloned()
+        .collect();
 
     StateFile {
         generated_at: chrono::Utc::now().to_rfc3339(),
@@ -328,13 +335,14 @@ mod tests {
     }
 
     #[test]
-    fn active_is_sorted_and_deduped() {
+    fn active_is_deduped_and_keeps_recency_order() {
         let s = build(
             &[],
             &["openrouter".into(), "anthropic".into(), "openrouter".into()],
             15.0,
         );
-        assert_eq!(s.active, vec!["anthropic", "openrouter"]);
+        // Order is the caller's (most-recent activity first), not alphabetical.
+        assert_eq!(s.active, vec!["openrouter", "anthropic"]);
         assert!((s.active_window_secs - 15.0).abs() < 1e-9);
     }
 

@@ -31,9 +31,10 @@ use netlink_sys::{protocols::NETLINK_SOCK_DIAG, Socket, SocketAddr};
 
 /// Default "recently used" window: data moved on a provider socket within
 /// this many milliseconds ⇒ active. Long enough to bridge the gaps between
-/// streamed tokens and the model "thinking", short enough that the indicator
-/// goes quiet soon after a reply ends.
-pub const DEFAULT_WINDOW_MS: u64 = 15_000;
+/// streamed tokens and the model "thinking" — and to survive the human
+/// round-trip of reading a reply before glancing back up at the bar — while
+/// still going quiet soon after a reply ends.
+pub const DEFAULT_WINDOW_MS: u64 = 30_000;
 
 /// How often the DNS table is refreshed.
 const RESOLVE_EVERY: Duration = Duration::from_secs(300);
@@ -219,6 +220,25 @@ impl Sampler {
                     self.warned = true;
                 }
                 BTreeSet::new()
+            }
+        }
+    }
+
+    /// Same as `active_ids` but ordered by most-recent activity — the order
+    /// the state file's `active` list uses, so `active[0]` is the provider
+    /// actually in use right now.
+    pub fn active_order(&mut self) -> Vec<String> {
+        self.refresh_peers_if_due();
+        match dump_sockets() {
+            Ok(socks) => active::active_order(&self.peers, &socks, self.window_ms),
+            Err(e) => {
+                if !self.warned {
+                    eprintln!(
+                        "llmedomed: activity signal unavailable ({e}); continuing without it"
+                    );
+                    self.warned = true;
+                }
+                Vec::new()
             }
         }
     }

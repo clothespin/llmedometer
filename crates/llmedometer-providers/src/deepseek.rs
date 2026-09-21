@@ -22,9 +22,7 @@
 //! condition).
 
 use llmedometer_core::config::DeepSeekCfg;
-use llmedometer_core::meter::{
-    BalanceReading, Capabilities, MeterReading, Status,
-};
+use llmedometer_core::meter::{BalanceReading, Capabilities, MeterReading, Status};
 use llmedometer_core::provider::{FetchContext, Provider, ProviderError};
 
 const DEFAULT_BASE: &str = "https://api.deepseek.com";
@@ -56,7 +54,11 @@ impl DeepSeekProvider {
         cfg.api_key
             .clone()
             .filter(|t| !t.trim().is_empty())
-            .or_else(|| std::env::var("DEEPSEEK_API_KEY").ok().filter(|t| !t.trim().is_empty()))
+            .or_else(|| {
+                std::env::var("DEEPSEEK_API_KEY")
+                    .ok()
+                    .filter(|t| !t.trim().is_empty())
+            })
             .ok_or_else(|| {
                 ProviderError::Auth(
                     "no DeepSeek API key found — set `api_key` in config or the \
@@ -78,7 +80,10 @@ impl DeepSeekProvider {
             .map_err(ProviderError::from)?;
 
         let status = resp.status();
-        if matches!(status, reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN) {
+        if matches!(
+            status,
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+        ) {
             return Err(ProviderError::Auth(
                 "401/403 — DeepSeek API key is missing or invalid".into(),
             ));
@@ -139,10 +144,15 @@ impl Provider for DeepSeekProvider {
     }
 }
 
-fn parse_balance(json: &serde_json::Value, available: bool, prov: &DeepSeekProvider) -> MeterReading {
+fn parse_balance(
+    json: &serde_json::Value,
+    available: bool,
+    prov: &DeepSeekProvider,
+) -> MeterReading {
     let mut notes: Vec<String> = Vec::new();
     if !available {
-        notes.push("balance unavailable for new API calls (top up on platform.deepseek.com)".into());
+        notes
+            .push("balance unavailable for new API calls (top up on platform.deepseek.com)".into());
     }
 
     // Prefer a USD entry; fall back to the first one if only CNY (etc.) is present.
@@ -171,7 +181,11 @@ fn parse_balance(json: &serde_json::Value, available: bool, prov: &DeepSeekProvi
         }
     }
 
-    let status = if available { Status::Active } else { Status::RateLimited };
+    let status = if available {
+        Status::Active
+    } else {
+        Status::RateLimited
+    };
 
     MeterReading {
         provider: "deepseek".into(),
@@ -193,7 +207,8 @@ fn parse_balance(json: &serde_json::Value, available: bool, prov: &DeepSeekProvi
 
 /// Parse a decimal amount string (`"14.00"`) to f64; `None` when absent/malformed.
 fn parse_decimal(v: Option<&serde_json::Value>) -> Option<f64> {
-    v.and_then(|x| x.as_str()).and_then(|s| s.trim().parse::<f64>().ok())
+    v.and_then(|x| x.as_str())
+        .and_then(|s| s.trim().parse::<f64>().ok())
         .or_else(|| v.and_then(|x| x.as_f64()))
 }
 

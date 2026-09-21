@@ -153,6 +153,37 @@ pub fn active_ids(peers: &[PeerEntry], sockets: &[SocketObs], window_ms: u64) ->
     out
 }
 
+/// Active provider ids ordered by most-recent socket activity (lowest idle
+/// time first; alphabetical tie-break for stability). This — not
+/// alphabetical — order is what the state file's `active` list exposes, so
+/// readers' `active[0]` lands on the provider actually in use right now
+/// rather than the alphabetically-first active one.
+pub fn active_order(peers: &[PeerEntry], sockets: &[SocketObs], window_ms: u64) -> Vec<String> {
+    use std::collections::HashMap;
+    let mut best: HashMap<String, u64> = HashMap::new();
+    for s in sockets {
+        if s.idle_ms > window_ms {
+            continue;
+        }
+        let peer = normalize_ip(s.peer);
+        for p in peers {
+            if p.port == s.peer_port && normalize_ip(p.ip) == peer {
+                match best.get_mut(&p.id) {
+                    Some(prev) => {
+                        *prev = (*prev).min(s.idle_ms);
+                    }
+                    None => {
+                        best.insert(p.id.clone(), s.idle_ms);
+                    }
+                }
+            }
+        }
+    }
+    let mut out: Vec<(String, u64)> = best.into_iter().collect();
+    out.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    out.into_iter().map(|(id, _)| id).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,5 +356,72 @@ mod tests {
         assert!(!active_ids(&peers(), &socks, 30_000).is_empty());
         let socks = vec![obs("160.79.104.10", 443, 30_001)];
         assert!(active_ids(&peers(), &socks, 30_000).is_empty());
+    }
+
+    #[test]
+    fn order_most_recent_first_not_alphabetical() {
+        // anthropic is more recent, openrouter is stale-but-in-window.
+        let socks = vec![
+            obs("160.79.104.10", 443, 500),
+            obs("104.18.32.47", 443, 4_000),
+        ];
+        assert_eq!(
+            active_order(&peers(), &socks, 30_000),
+            vec!["anthropic", "openrouter"]
+        );
+    }
+
+    #[test]
+    fn order_reverse_of_alphabetical_when_fresher() {
+        // openrouter is the freshest even though it sorts after anthropic.
+        let socks = vec![
+            obs("160.79.104.10", 443, 4_000),
+            obs("104.18.32.47", 443, 500),
+        ];
+        assert_eq!(
+            active_order(&peers(), &socks, 30_000),
+            vec!["openrouter", "anthropic"]
+        );
+    }
+
+    #[test]
+    fn order_multiple_sockets_use_minimum_idle() {
+        // openrouter has two sockets (v4 + v6); its freshest beats anthropic.
+        let socks = vec![
+            obs("104.18.32.47", 443, 9_000),
+            obs("2606:4700::1", 443, 300),
+            obs("160.79.104.10", 443, 5_000),
+        ];
+        assert_eq!(
+            active_order(&peers(), &socks, 30_000),
+            vec!["openrouter", "anthropic"]
+        );
+    }
+
+    #[test]
+    fn order_excludes_stale_and_dedups() {
+        // openrouter v6 is stale; only v4 in-window. anthropic freshest.
+        let socks = vec![
+            obs("2606:4700::1", 443, 60_000),
+            obs("104.18.32.47", 443, 8_000),
+            obs("104.18.32.47", 443, 9_000),
+            obs("160.79.104.10", 443, 1_000),
+        ];
+        assert_eq!(
+            active_order(&peers(), &socks, 30_000),
+            vec!["anthropic", "openrouter"]
+        );
+    }
+
+    #[test]
+    fn order_equal_idle_breaks_alphabetically() {
+        let socks = vec![
+            obs("104.18.32.47", 443, 1_000),
+            obs("160.79.104.10", 443, 1_000),
+        ];
+        assert_eq!(
+            active_order(&peers(), &socks, 30_000),
+            vec!["anthropic", "openrouter"]
+        );
     }
 }

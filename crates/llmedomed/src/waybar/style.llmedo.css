@@ -1,0 +1,16 @@
+/* ── llmedometer: collapse the bar section when there's no recent metered
+   activity. Both modules go idle together (driven off the same "metered
+   provider seen within HIDE_AFTER" signal). The image module gets .empty from
+   waybar once icon.png is removed; the text module's text is emptied by
+   llmedomed.py. Zeroing the padding makes each take up no room, so the pair
+   disappears cleanly. */
+#image#llmedo.empty {
+    padding: 0;
+    margin: 0;
+    min-width: 0;
+}
+#custom-llmedomed.idle {
+    padding: 0;
+    margin: 0;
+    min-width: 0;
+}

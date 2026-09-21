@@ -1,0 +1,26 @@
+// llmedo-modules.jsonc — the waybar modules that `llmedomed --waybar` wires
+// into your bar. To enable:
+//   1. Add "image#llmedo" and "custom/llmedomed" to your config.jsonc
+//      `modules-right` array (position between the battery and the clock,
+//      matching the shipped layout).
+//   2. Paste the two definitions below into the same object in config.jsonc
+//      (or `include` this file). Paths assume the binary was installed to
+//      ~/.local/bin/llmedomed — adjust `on-click` if yours lives elsewhere.
+{
+  "image#llmedo": {
+    "path": "$HOME/.cache/llmedomed/icon.png",
+    "size": 22,
+    "signal": 8,
+    "interval": 60,
+    "on-click": "sh -c '$HOME/.local/bin/llmedomed --once >/dev/null 2>&1 &'"
+  },
+  "custom/llmedomed": {
+    "format": "{text}",
+    "return-type": "json",
+    "max-length": 60,
+    "interval": 30,
+    "hide-empty-text": true,
+    "on-click": "sh -c '$HOME/.local/bin/llmedomed --once >/dev/null 2>&1 &'",
+    "exec": "$HOME/.local/bin/llmedomed --bar"
+  }
+}

@@ -17,3 +17,7 @@ config.local.toml
 
 # Generated display assets
 /assets/generated/
+
+# Python bytecode (crate bundles .py waybar oracles as test fixtures)
+__pycache__/
+*.pyc

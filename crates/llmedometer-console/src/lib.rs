@@ -107,10 +107,7 @@ fn mini_segment(r: &MeterReading, o: RenderOpts) -> (usize, String) {
     // near → yellow, else green); a balance is colored by the provider's
     // status (an empty wallet reads red, a funded one green).
     let value_color = if is_percent {
-        let v = r
-            .headline_window()
-            .map(|w| w.used_fraction)
-            .unwrap_or(0.0);
+        let v = r.headline_window().map(|w| w.used_fraction).unwrap_or(0.0);
         if v >= 1.0 {
             "red"
         } else if v >= 0.8 {
@@ -195,17 +192,10 @@ fn render_one(out: &mut String, r: &MeterReading, o: RenderOpts) {
                 .unwrap_or_default();
             push(
                 out,
-                &style(
-                    o,
-                    "dim",
-                    &format!("  balance  ${:.2}{}\n", b.total, budget),
-                ),
+                &style(o, "dim", &format!("  balance  ${:.2}{}\n", b.total, budget)),
             );
         } else if r.status == Status::Unknown {
-            push(
-                out,
-                &style(o, "red", "  (no data — see status below)\n"),
-            );
+            push(out, &style(o, "red", "  (no data — see status below)\n"));
         } else {
             push(out, &style(o, "dim", "  (no usage windows reported)\n"));
         }
@@ -227,14 +217,23 @@ fn render_one(out: &mut String, r: &MeterReading, o: RenderOpts) {
         Status::RateLimited => ("red", "rate limited"),
         Status::Unknown => ("red", "unknown/offline"),
     };
-    let marker = if r.status == Status::Unknown { " ✗" } else { "" };
+    let marker = if r.status == Status::Unknown {
+        " ✗"
+    } else {
+        ""
+    };
     push(
         out,
         &style(o, color, &format!("  status   {label}{marker}\n")),
     );
 }
 
-fn render_window(out: &mut String, r: &MeterReading, w: &llmedometer_core::meter::WindowReading, o: RenderOpts) {
+fn render_window(
+    out: &mut String,
+    r: &MeterReading,
+    w: &llmedometer_core::meter::WindowReading,
+    o: RenderOpts,
+) {
     let pct = (w.used_fraction * 100.0).round();
     let bar = bar(pct);
     let bar_color = if w.used_fraction >= 1.0 {
@@ -248,18 +247,15 @@ fn render_window(out: &mut String, r: &MeterReading, w: &llmedometer_core::meter
     let binding = if w.is_binding { " *" } else { "" };
     push(out, &format!("  {label:<18}"));
     push(out, &style(o, bar_color, &format!("{bar}")));
-    push(
-        out,
-        &style(
-            o,
-            "dim",
-            &format!(" {pct:3.0}%"),
-        ),
-    );
+    push(out, &style(o, "dim", &format!(" {pct:3.0}%")));
     if let Some(reset) = w.reset_at {
         push(
             out,
-            &style(o, "dim", &format!("  resets {}", human_reset(reset, Utc::now()))),
+            &style(
+                o,
+                "dim",
+                &format!("  resets {}", human_reset(reset, Utc::now())),
+            ),
         );
     }
     push(out, &style(o, "dim", binding));
@@ -371,25 +367,46 @@ mod tests {
 
     #[test]
     fn mini_window_shows_percent() {
-        let s = render_mini(&[windowed("anthropic", "Anthropic (Claude Max)", 0.29, Status::Active)], no_color(), None);
+        let s = render_mini(
+            &[windowed(
+                "anthropic",
+                "Anthropic (Claude Max)",
+                0.29,
+                Status::Active,
+            )],
+            no_color(),
+            None,
+        );
         assert_eq!(s, "Anth 29%");
     }
 
     #[test]
     fn mini_balance_shows_bare_amount_not_percent() {
-        let s = render_mini(&[balanced("deepseek", "DeepSeek", 70.0, Status::Active)], no_color(), None);
+        let s = render_mini(
+            &[balanced("deepseek", "DeepSeek", 70.0, Status::Active)],
+            no_color(),
+            None,
+        );
         assert_eq!(s, "Deep $70.00");
     }
 
     #[test]
     fn mini_empty_balance_marks_out() {
-        let s = render_mini(&[balanced("deepseek", "DeepSeek", 0.0, Status::RateLimited)], no_color(), None);
+        let s = render_mini(
+            &[balanced("deepseek", "DeepSeek", 0.0, Status::RateLimited)],
+            no_color(),
+            None,
+        );
         assert_eq!(s, "Deep $0.00 ✗");
     }
 
     #[test]
     fn mini_warning_marker() {
-        let s = render_mini(&[windowed("anthropic", "Anthropic", 0.9, Status::Warning)], no_color(), None);
+        let s = render_mini(
+            &[windowed("anthropic", "Anthropic", 0.9, Status::Warning)],
+            no_color(),
+            None,
+        );
         assert_eq!(s, "Anth 90% !");
     }
 

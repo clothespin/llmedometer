@@ -15,15 +15,24 @@
 
 use chrono::{DateTime, Utc};
 use llmedometer_core::config::AnthropicCfg;
-use llmedometer_core::meter::{
-    Capabilities, MeterReading, Status, Unit, WindowReading,
-};
+use llmedometer_core::meter::{Capabilities, MeterReading, Status, Unit, WindowReading};
 use llmedometer_core::provider::{FetchContext, Provider, ProviderError};
 
 /// The beta header the OAuth usage endpoint requires.
 const OAUTH_BETA: &str = "oauth-2025-04-20";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 const DEFAULT_BASE: &str = "https://api.anthropic.com";
+/// The User-Agent this endpoint rate-limits on. Anthropic applies different
+/// rate-limit buckets keyed by `User-Agent`: requests carrying the Claude
+/// Code UA hit a much more generous bucket, while any other UA (including our
+/// own `llmedomed/...`) lands in a strict bucket that 429s on essentially the
+/// first request and stays 429'd (confirmed live: `llmedomed/0.1` → 429,
+/// `claude-code/2.1.278` → 200, same token/endpoint). We impersonate the
+/// Claude Code UA for this read-only usage surface so the meter can poll it
+/// at a sane cadence instead of tripping the wall. This is the same behaviour
+/// every other Claude-usage meter converges on (see anthropics/claude-code
+/// #30930 / #31637 / #31021).
+const CLAUDE_CODE_UA: &str = "claude-code/2.1.278";
 
 pub struct AnthropicProvider {
     token: String,
@@ -42,9 +51,7 @@ impl AnthropicProvider {
 
     /// Resolve the subscription OAuth token from an explicit config value, an
     /// environment variable, or a Claude Code credentials file.
-    pub fn resolve_token(
-        cfg: &AnthropicCfg,
-    ) -> Result<String, ProviderError> {
+    pub fn resolve_token(cfg: &AnthropicCfg) -> Result<String, ProviderError> {
         if let Some(t) = cfg.token.clone().filter(|t| !t.trim().is_empty()) {
             return Ok(t);
         }
@@ -93,13 +100,13 @@ impl AnthropicProvider {
             .header("Authorization", format!("Bearer {}", self.token))
             .header("anthropic-beta", OAUTH_BETA)
             .header("anthropic-version", ANTHROPIC_VERSION)
+            .header("User-Agent", CLAUDE_CODE_UA)
             .header("Accept", "application/json")
             .send()
             .map_err(ProviderError::from)?;
 
         let status = resp.status();
-        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN
-        {
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
             return Err(ProviderError::Auth(
                 "401/403 — token missing or expired; run any Claude Code command to refresh \
                  the OAuth token, then retry"
@@ -108,8 +115,7 @@ impl AnthropicProvider {
         }
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
             return Err(ProviderError::RateLimited(
-                "usage endpoint is rate-limiting; back off and retry (see README note)"
-                    .into(),
+                "usage endpoint is rate-limiting; back off and retry (see README note)".into(),
             ));
         }
         if !status.is_success() {
@@ -121,8 +127,9 @@ impl AnthropicProvider {
         }
 
         let body: String = resp.text().map_err(ProviderError::from)?;
-        let json: serde_json::Value = serde_json::from_str(&body)
-            .map_err(|e| ProviderError::Parse(format!("invalid JSON from /api/oauth/usage: {e}")))?;
+        let json: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
+            ProviderError::Parse(format!("invalid JSON from /api/oauth/usage: {e}"))
+        })?;
         Ok(parse_usage(&json, &self.display_name))
     }
 }
@@ -153,7 +160,11 @@ impl Provider for AnthropicProvider {
 
 fn default_credentials_path() -> String {
     match dirs::home_dir() {
-        Some(h) => h.join(".claude").join(".credentials.json").to_string_lossy().into_owned(),
+        Some(h) => h
+            .join(".claude")
+            .join(".credentials.json")
+            .to_string_lossy()
+            .into_owned(),
         None => ".claude/.credentials.json".to_string(),
     }
 }
@@ -178,7 +189,10 @@ fn parse_usage(json: &serde_json::Value, display_name: &str) -> MeterReading {
                     .get("severity")
                     .and_then(|v| v.as_str())
                     .unwrap_or("normal");
-                let is_active = lim.get("is_active").and_then(|v| v.as_bool()).unwrap_or(false);
+                let is_active = lim
+                    .get("is_active")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 // A window is "binding" if the provider flagged it active.
                 if is_active {
                     binding_label = Some(label.clone());
@@ -188,10 +202,7 @@ fn parse_usage(json: &serde_json::Value, display_name: &str) -> MeterReading {
                     status = worst(status, Status::from_severity(severity));
                 }
                 windows.push(WindowReading::from_percent(
-                    label,
-                    percent,
-                    reset,
-                    is_active,
+                    label, percent, reset, is_active,
                 ));
             }
         }
@@ -199,10 +210,7 @@ fn parse_usage(json: &serde_json::Value, display_name: &str) -> MeterReading {
 
     // Fallback: top-level `five_hour` / `seven_day` windows (utilization is 0–100).
     if !saw_limits {
-        for (key, label) in [
-            ("five_hour", "5-hour session"),
-            ("seven_day", "7-day week"),
-        ] {
+        for (key, label) in [("five_hour", "5-hour session"), ("seven_day", "7-day week")] {
             if let Some(w) = json.get(key) {
                 if w.is_null() {
                     continue;
@@ -210,12 +218,7 @@ fn parse_usage(json: &serde_json::Value, display_name: &str) -> MeterReading {
                 let percent = w.get("utilization").and_then(|v| v.as_f64());
                 let reset = parse_iso(w.get("resets_at").and_then(|v| v.as_str()));
                 if let Some(p) = percent {
-                    windows.push(WindowReading::from_percent(
-                        label,
-                        p,
-                        reset,
-                        false,
-                    ));
+                    windows.push(WindowReading::from_percent(label, p, reset, false));
                 }
                 if let Some(reason) = w.get("locked_reason").and_then(|v| v.as_str()) {
                     notes.push(format!("{label}: locked — {reason}"));

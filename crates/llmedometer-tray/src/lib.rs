@@ -231,10 +231,8 @@ pub fn render_icon(r: &MeterReading) -> [u8; ICON_SIZE * ICON_SIZE * 4] {
     if let Some((mark, src_w)) = load_mark(ICON_SIZE) {
         for y in 0..mark_w {
             for x in 0..mark_w {
-                let sx = (x as f32 / mark_w as f32 * src_w as f32)
-                    .min(src_w as f32 - 1.0) as usize;
-                let sy = (y as f32 / mark_w as f32 * src_w as f32)
-                    .min(src_w as f32 - 1.0) as usize;
+                let sx = (x as f32 / mark_w as f32 * src_w as f32).min(src_w as f32 - 1.0) as usize;
+                let sy = (y as f32 / mark_w as f32 * src_w as f32).min(src_w as f32 - 1.0) as usize;
                 let s = (sy * src_w + sx) * 4;
                 if mark[s + 3] == 0 {
                     continue;
@@ -332,7 +330,12 @@ mod tests {
             provider: "test".into(),
             display_name: "Test".into(),
             fetched_at: chrono::Utc::now(),
-            windows: vec![WindowReading::from_percent("5-hour session", frac * 100.0, None, binding)],
+            windows: vec![WindowReading::from_percent(
+                "5-hour session",
+                frac * 100.0,
+                None,
+                binding,
+            )],
             balance: None,
             status: Status::Active,
             notes: vec![],
@@ -343,7 +346,8 @@ mod tests {
     #[test]
     fn gauge_fraction_prefers_binding() {
         let mut r = reading(0.3, false);
-        r.windows.push(WindowReading::from_percent("7-day week", 70.0, None, true));
+        r.windows
+            .push(WindowReading::from_percent("7-day week", 70.0, None, true));
         assert!((gauge_fraction(&r).unwrap() - 0.7).abs() < 1e-9);
     }
 
@@ -408,6 +412,9 @@ mod tests {
         let r = reading(0.29, true);
         let icon = render_icon(&r);
         let opaque = icon.chunks(4).filter(|c| c[3] > 0).count();
-        assert!(opaque > 200, "expected a visible icon, got {opaque} opaque px");
+        assert!(
+            opaque > 200,
+            "expected a visible icon, got {opaque} opaque px"
+        );
     }
 }
