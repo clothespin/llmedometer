@@ -10,6 +10,7 @@
 
 pub mod active;
 pub mod config;
+pub mod guard;
 pub mod meter;
 pub mod provider;
 pub mod statefile;
@@ -19,7 +20,8 @@ pub use config::{
     AnthropicCfg, Config, DeepSeekCfg, GeneralCfg, OpenAiCfg, OpenRouterCfg, ProviderCfg,
     DEFAULT_SERVE_PORT,
 };
+pub use guard::{ApiGuard, Endpoint, Violation, ENDPOINTS};
 pub use meter::{BalanceReading, Capabilities, MeterReading, Status, Unit, WindowReading};
-pub use provider::{FetchContext, Provider, ProviderError};
+pub use provider::{FetchContext, GuardedRequest, Provider, ProviderError};
 pub use statefile::{build, default_path, write_atomic, Headline, StateFile, StateProvider};
 pub use store::MeterStore;

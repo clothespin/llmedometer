@@ -127,7 +127,6 @@ impl OpenAiProvider {
     fn fetch_inner(&self, ctx: &FetchContext) -> Result<MeterReading, ProviderError> {
         let url = format!("{}/backend-api/wham/usage", self.base_url);
         let resp = ctx
-            .client
             .get(&url)
             .timeout(ctx.timeout)
             .header("Authorization", format!("Bearer {}", self.access_token))

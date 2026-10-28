@@ -68,10 +68,16 @@ impl DeepSeekProvider {
             })
     }
 
+    /// The single URL this provider reads. Named here so the API guard, the
+    /// tests, and `--doctor` all speak about the same endpoint instead of each
+    /// rebuilding the string and hoping they agree.
+    pub fn metering_url(&self) -> String {
+        format!("{}/user/balance", self.base_url)
+    }
+
     fn fetch_inner(&self, ctx: &FetchContext) -> Result<MeterReading, ProviderError> {
-        let url = format!("{}/user/balance", self.base_url);
+        let url = self.metering_url();
         let resp = ctx
-            .client
             .get(&url)
             .timeout(ctx.timeout)
             .header("Authorization", format!("Bearer {}", self.api_key))

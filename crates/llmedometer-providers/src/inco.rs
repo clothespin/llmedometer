@@ -61,7 +61,6 @@ impl IncoProvider {
     fn fetch_inner(&self, ctx: &FetchContext) -> Result<MeterReading, ProviderError> {
         let url = format!("{}/v1/models", self.base_url);
         let resp = ctx
-            .client
             .get(&url)
             .timeout(ctx.timeout)
             .header("Authorization", format!("Bearer {}", self.api_key))

@@ -24,6 +24,7 @@ reqwest = { version = "0.12", features = ["blocking", "json"] }
 clap = { version = "4", features = ["derive"] }
 toml = "0.8"
 dirs = "5"
+url = "2"
 tiny_http = "0.12"
 netlink-sys = "0.9"
 netlink-packet-core = "0.9"

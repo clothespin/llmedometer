@@ -13,3 +13,4 @@ dirs = { workspace = true }
 thiserror = { workspace = true }
 anyhow = { workspace = true }
 reqwest = { workspace = true }
+url = { workspace = true }

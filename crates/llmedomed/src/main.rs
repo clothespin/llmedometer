@@ -270,8 +270,14 @@ fn main() -> Result<()> {
         cfg.general.no_color = true;
     }
 
-    let ctx =
-        FetchContext::new("llmedomed/0.1 (+https://github.com/llmedomed)".to_string()).unwrap();
+    // The HTTP client carries the API guard. A configured `base_url` override
+    // widens the set of acceptable *hosts* only; paths and methods stay
+    // allowlisted (see llmedometer_core::guard).
+    let ctx = FetchContext::for_config(
+        "llmedomed/0.1 (+https://github.com/llmedomed)".to_string(),
+        &cfg,
+    )
+    .unwrap();
 
     // Doctor mode: probe every known provider end-to-end and report what works,
     // what is detected-but-failing, and what is not detected, then exit.

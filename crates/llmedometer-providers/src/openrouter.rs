@@ -123,7 +123,6 @@ impl OpenRouterProvider {
     /// GET a JSON endpoint, mapping auth/429/HTTP errors onto `ProviderError`.
     fn get_json(&self, ctx: &FetchContext, url: &str) -> Result<serde_json::Value, ProviderError> {
         let resp = ctx
-            .client
             .get(url)
             .timeout(ctx.timeout)
             .header("Authorization", format!("Bearer {}", self.api_key))

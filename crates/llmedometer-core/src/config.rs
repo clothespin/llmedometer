@@ -160,6 +160,33 @@ pub enum ProviderCfg {
     Inco(IncoCfg),
 }
 
+impl ProviderCfg {
+    /// Stable provider id, matching `Provider::id()` and the guard's allowlist.
+    pub fn id(&self) -> &'static str {
+        match self {
+            ProviderCfg::Anthropic(_) => "anthropic",
+            ProviderCfg::OpenAi(_) => "openai",
+            ProviderCfg::DeepSeek(_) => "deepseek",
+            ProviderCfg::OpenRouter(_) => "openrouter",
+            ProviderCfg::Inco(_) => "inco",
+        }
+    }
+
+    /// A configured `base_url` override, if any.
+    ///
+    /// The API guard widens its *host* set from exactly these values
+    /// (`ApiGuard::with_override_hosts`) — paths and methods stay fixed.
+    pub fn base_url(&self) -> Option<&str> {
+        match self {
+            ProviderCfg::Anthropic(c) => c.base_url.as_deref(),
+            ProviderCfg::OpenAi(c) => c.base_url.as_deref(),
+            ProviderCfg::DeepSeek(c) => c.base_url.as_deref(),
+            ProviderCfg::OpenRouter(c) => c.base_url.as_deref(),
+            ProviderCfg::Inco(c) => c.base_url.as_deref(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
