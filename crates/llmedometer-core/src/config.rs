@@ -93,6 +93,9 @@ pub struct DeepSeekCfg {
     pub budget_usd: Option<f64>,
     /// Base URL override (default `https://api.deepseek.com`).
     pub base_url: Option<String>,
+    /// JSON auth store to read the key from, instead of the default search
+    /// (see `llmedometer_providers::creds`). The file maps provider id → key.
+    pub credentials_path: Option<String>,
 }
 impl Default for DeepSeekCfg {
     fn default() -> Self {
@@ -100,6 +103,7 @@ impl Default for DeepSeekCfg {
             api_key: None,
             budget_usd: None,
             base_url: None,
+            credentials_path: None,
         }
     }
 }
@@ -114,6 +118,8 @@ pub struct OpenRouterCfg {
     /// Optional budget denominator (USD) for the gauge when the key has no
     /// credit limit set.
     pub budget_usd: Option<f64>,
+    /// JSON auth store to read the key from, instead of the default search.
+    pub credentials_path: Option<String>,
 }
 impl Default for OpenRouterCfg {
     fn default() -> Self {
@@ -121,6 +127,7 @@ impl Default for OpenRouterCfg {
             api_key: None,
             base_url: None,
             budget_usd: None,
+            credentials_path: None,
         }
     }
 }
@@ -139,12 +146,15 @@ pub struct IncoCfg {
     pub api_key: Option<String>,
     /// Base URL override (default `https://api.inco.ai`).
     pub base_url: Option<String>,
+    /// JSON auth store to read the key from, instead of the default search.
+    pub credentials_path: Option<String>,
 }
 impl Default for IncoCfg {
     fn default() -> Self {
         Self {
             api_key: None,
             base_url: None,
+            credentials_path: None,
         }
     }
 }

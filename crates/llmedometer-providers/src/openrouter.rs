@@ -16,6 +16,7 @@
 //! as a note — OpenRouter doesn't give an absolute reset timestamp on these
 //! endpoints, so we don't invent one.
 
+use crate::creds;
 use llmedometer_core::config::OpenRouterCfg;
 use llmedometer_core::meter::{BalanceReading, Capabilities, MeterReading, Status, WindowReading};
 use llmedometer_core::provider::{FetchContext, Provider, ProviderError};
@@ -44,23 +45,16 @@ impl OpenRouterProvider {
         }
     }
 
-    /// Resolve the key from config or the `OPENROUTER_API_KEY` env var.
+    /// Resolve the key from config, the `OPENROUTER_API_KEY` env var, or the
+    /// auth stores agents already write. See [`crate::creds::resolve_api_key`].
     pub fn resolve_key(cfg: &OpenRouterCfg) -> Result<String, ProviderError> {
-        cfg.api_key
-            .clone()
-            .filter(|t| !t.trim().is_empty())
-            .or_else(|| {
-                std::env::var("OPENROUTER_API_KEY")
-                    .ok()
-                    .filter(|t| !t.trim().is_empty())
-            })
-            .ok_or_else(|| {
-                ProviderError::Auth(
-                    "no OpenRouter API key found — set `api_key` in config or the \
-                     OPENROUTER_API_KEY env var"
-                        .into(),
-                )
-            })
+        creds::resolve_api_key(
+            "openrouter",
+            "OPENROUTER_API_KEY",
+            cfg.api_key.clone(),
+            cfg.credentials_path.clone(),
+            cfg.base_url.clone(),
+        )
     }
 
     /// Fetch the key's credit limit/remaining; fall back to `/credits` if the

@@ -21,6 +21,7 @@
 //! `is_available == false` maps to `RateLimited` (a 402 "insufficient balance"
 //! condition).
 
+use crate::creds;
 use llmedometer_core::config::DeepSeekCfg;
 use llmedometer_core::meter::{BalanceReading, Capabilities, MeterReading, Status};
 use llmedometer_core::provider::{FetchContext, Provider, ProviderError};
@@ -49,23 +50,17 @@ impl DeepSeekProvider {
         }
     }
 
-    /// Resolve the API key from config or the `DEEPSEEK_API_KEY` env var.
+    /// Resolve the API key: config `api_key`, then `DEEPSEEK_API_KEY`, then the
+    /// auth stores agents already write (`~/.pi/agent/auth.json`, …). See
+    /// [`crate::creds::resolve_api_key`] for the full order.
     pub fn resolve_key(cfg: &DeepSeekCfg) -> Result<String, ProviderError> {
-        cfg.api_key
-            .clone()
-            .filter(|t| !t.trim().is_empty())
-            .or_else(|| {
-                std::env::var("DEEPSEEK_API_KEY")
-                    .ok()
-                    .filter(|t| !t.trim().is_empty())
-            })
-            .ok_or_else(|| {
-                ProviderError::Auth(
-                    "no DeepSeek API key found — set `api_key` in config or the \
-                     DEEPSEEK_API_KEY env var"
-                        .into(),
-                )
-            })
+        creds::resolve_api_key(
+            "deepseek",
+            "DEEPSEEK_API_KEY",
+            cfg.api_key.clone(),
+            cfg.credentials_path.clone(),
+            cfg.base_url.clone(),
+        )
     }
 
     /// The single URL this provider reads. Named here so the API guard, the

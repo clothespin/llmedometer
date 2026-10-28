@@ -18,6 +18,7 @@
 //!   429 -> RateLimited (throttled)
 //!   other -> Http error (degrades to status Unknown in the loop)
 
+use crate::creds;
 use llmedometer_core::config::IncoCfg;
 use llmedometer_core::meter::{Capabilities, MeterReading, Status};
 use llmedometer_core::provider::{FetchContext, Provider, ProviderError};
@@ -39,23 +40,16 @@ impl IncoProvider {
         }
     }
 
-    /// Resolve the API key from config or the `INCO_API_KEY` env var.
+    /// Resolve the API key: config `api_key`, then `INCO_API_KEY`, then the
+    /// auth stores agents already write. See [`crate::creds::resolve_api_key`].
     pub fn resolve_key(cfg: &IncoCfg) -> Result<String, ProviderError> {
-        cfg.api_key
-            .clone()
-            .filter(|t| !t.trim().is_empty())
-            .or_else(|| {
-                std::env::var("INCO_API_KEY")
-                    .ok()
-                    .filter(|t| !t.trim().is_empty())
-            })
-            .ok_or_else(|| {
-                ProviderError::Auth(
-                    "no Inco API key found — set `api_key` in config or the \
-                     INCO_API_KEY env var"
-                        .into(),
-                )
-            })
+        creds::resolve_api_key(
+            "inco",
+            "INCO_API_KEY",
+            cfg.api_key.clone(),
+            cfg.credentials_path.clone(),
+            cfg.base_url.clone(),
+        )
     }
 
     fn fetch_inner(&self, ctx: &FetchContext) -> Result<MeterReading, ProviderError> {

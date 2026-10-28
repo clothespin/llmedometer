@@ -5,6 +5,7 @@
 //! a list of live providers.
 
 pub mod anthropic;
+pub mod creds;
 pub mod deepseek;
 pub mod inco;
 pub mod openai;
