@@ -53,8 +53,11 @@ With no config file, providers are **auto-detected** from credentials already on
 |---|---|---|
 | Anthropic | `~/.claude/.credentials.json` (Claude Code login) | `ANTHROPIC_OAUTH_TOKEN` |
 | OpenAI / ChatGPT | `~/.codex/auth.json` (`codex login`) | `OPENAI_ACCESS_TOKEN` + `OPENAI_ACCOUNT_ID` |
-| DeepSeek | — | `DEEPSEEK_API_KEY` |
-| OpenRouter | — | `OPENROUTER_API_KEY` |
+| DeepSeek | `~/.pi/agent/auth.json`, `~/.local/share/opencode/auth.json`, `~/.config/opencode/auth.json` (`{"deepseek": {"type": "api_key", "key": "…"}}`) | `DEEPSEEK_API_KEY` |
+| OpenRouter | same auth stores, keyed `openrouter` | `OPENROUTER_API_KEY` |
+| Inco | same auth stores, keyed `inco` | `INCO_API_KEY` |
+
+Any of those stores can be named explicitly instead of searched, with `credentials_path` in config (or `LLMEDOMED_AUTH_FILE` for the whole search): pointing at a file that has no usable entry is an error, not a silent fall back to the search. `--doctor` reports which sources were tried when nothing is found.
 
 In long-running modes credentials are re-read every cycle, so a token refresh, login or logout is picked up without a restart. A provider whose credential fails auth is dropped from the live view until the credential changes (REVIEW C7 covers the explicit-config case).
 
@@ -131,6 +134,29 @@ Every request to a metered provider is a TCP connection from this machine to tha
 
 **Known blind spots:** traffic through an HTTP proxy or userspace VPN (the proxy is the peer); clients in another network namespace (containers); CDN edges shared with unrelated sites (`chatgpt.com` and `openrouter.ai` are Cloudflare-fronted, so a busy edge can produce a false positive). The signal cannot tell you *which model* is in use. Non-Linux builds always report `active: []`. `llmedomed --doctor` prints the resolved endpoints and whether the socket dump works on your host.
 
+## Security: the API guard
+
+The meter reads your balances with your real credentials, so it is not permitted to ask those credentials for anything else. Every HTTP request it makes is checked against a closed allowlist (`llmedometer-core/src/guard.rs`) **before** it leaves the process, and anything that is not on the list **panics** instead of being sent, retried, or quietly downgraded. The panic is the point: a meter that could be coaxed into a write call stops rather than pretending it is only reading. (Nothing else in the meter carries a credential: DNS lookups and the `sock_diag` socket dump for the activity signal send no key, and the dashboard, bar, tray and alert readers make no provider calls at all.)
+
+Three things must match, all of them, for a request to be sent:
+
+- **method** — `GET`, always. `POST`/`PUT`/`PATCH`/`DELETE` cannot be built, even by a future code path.
+- **path** — one of the metering endpoints in `guard::ENDPOINTS` (`/api/oauth/usage`, `/backend-api/wham/usage`, `/user/balance`, `/api/v1/auth/key`, `/api/v1/credits`, `/v1/models`). Query strings are ignored, so an allowlisted path cannot smuggle parameters past the check.
+- **host** — the documented host for that endpoint, compared as a whole hostname (so `api.deepseek.com.evil.tld` is not a match), plus loopback for the local fakes the tests use. `http` is accepted only to loopback; anything else must be `https`.
+
+A configured `base_url` widens the *host* set — a proxy or mirror is a supported setup — and never the paths or methods.
+
+### Which key may go where
+
+Enforcing the endpoint is not enough, because a `base_url` is also a place a key can be sent. So the source of the key decides:
+
+- A key you **name** — `api_key` in config, an `*_API_KEY` env var, or a file given by `credentials_path` — goes to the endpoint you configured. You chose both sides of that pair.
+- A key the meter **finds** in an agent login store (`~/.pi/agent/auth.json`, the OpenCode stores) is only ever carried to the metering host that key was issued for. A `base_url` copied from a snippet, mistyped, or planted in `~/.config/llmedometer/` therefore cannot turn automatic detection into a credential leak: resolution fails with `refusing to send the … credential found in <file> to the non-default host <url>` and tells you to state the key in config if you really do mean to use that endpoint.
+
+### Credentials in systemd units
+
+`llmedomed --install` forwards provider keys from the calling shell into the user unit (they were never forwarded before, which is why a shell-only `DEEPSEEK_API_KEY` left the installed daemon blind), and **preserves** the `Environment=` lines already in the unit when overwriting it, so re-running `--install` no longer deletes hand-added OpenRouter/Inco keys. A unit that ends up holding a credential is written `0600` — the template's own `HOME`/`PATH`/bus lines don't count as secrets, so a credential-free install keeps ordinary permissions. `LLMEDOMED_INSTALL_YES=1` answers the overwrite prompt.
+
 ## Configuration
 
 Optional. Without a file, everything is auto-detected. With a file, only the listed providers are used and the file's `[general]` values apply.
@@ -156,7 +182,8 @@ kind = "open_ai"                                 # ChatGPT / Codex subscription
 
 [[providers]]
 kind = "deep_seek"
-# api_key = "sk-…"                               # or DEEPSEEK_API_KEY
+# api_key = "sk-…"                               # or DEEPSEEK_API_KEY, or the auth stores above
+# credentials_path = "~/.pi/agent/auth.json"      # read the key from this file only
 budget_usd = 20.0                                # lets the balance render as a fraction
 
 [[providers]]
