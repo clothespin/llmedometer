@@ -223,10 +223,12 @@ fn data_summary(r: &llmedometer_core::meter::MeterReading) -> String {
 }
 
 /// Render the activity-signal section: resolved provider endpoints (grouped
-/// by provider) and which are active right now.
+/// by provider), which are active right now, and which candidate sockets were
+/// filtered out because their owning process is not a metered API client.
 pub fn render_activity(
     peers: &[(String, std::net::IpAddr, u16)],
     active: &std::collections::BTreeSet<String>,
+    excluded: &[llmedometer_core::active::ExcludedHit],
     color: bool,
 ) -> String {
     let mut out = String::new();
@@ -255,6 +257,23 @@ pub fn render_activity(
         };
         out.push_str(&format!("  {id:<12}{mark}\n"));
         out.push_str(&style(color, "dim", &format!("    {}\n", addrs.join(", "))));
+        // Sockets to these endpoints that were *not* counted, and who owned
+        // them — the difference between "idle" and "idle, but something here
+        // is talking to you".
+        let mut seen: Vec<String> = Vec::new();
+        for h in excluded.iter().filter(|h| h.provider == id) {
+            let line = format!(
+                "    filtered: {} (pid {}) → {ip}:{port} — not metered API use\n",
+                h.process,
+                h.pid,
+                ip = h.ip,
+                port = h.port
+            );
+            if !seen.contains(&line) {
+                seen.push(line.clone());
+                out.push_str(&style(color, "dim", &line));
+            }
+        }
     }
     out.pop();
     out

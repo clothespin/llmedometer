@@ -32,11 +32,21 @@ mod activity {
         pub fn new(_targets: Vec<(String, String, u16)>, window_ms: u64) -> Self {
             Self { window_ms }
         }
+        pub fn with_excluded(
+            _targets: Vec<(String, String, u16)>,
+            window_ms: u64,
+            _excluded: Vec<String>,
+        ) -> Self {
+            Self { window_ms }
+        }
         pub fn active_ids(&mut self) -> std::collections::BTreeSet<String> {
             Default::default()
         }
         pub fn active_order(&mut self) -> Vec<String> {
             Vec::new()
+        }
+        pub fn exclusions(&self) -> &[llmedometer_core::active::ExcludedHit] {
+            &[]
         }
     }
 }
@@ -114,6 +124,17 @@ struct Cli {
     /// (Linux; sampled every 2 s in watch mode, written to the state file).
     #[arg(long, default_value_t = activity::DEFAULT_WINDOW_MS as f64 / 1000.0)]
     active_window: f64,
+
+    /// Process names whose sockets never count as metered activity. Defaults
+    /// to browsers and webviews (firefox, chrome, chromium, WebKit…, whose
+    /// keep-alive pings to a CDN edge are otherwise indistinguishable from an
+    /// inference stream — and a web console is not billed against an API
+    /// balance). Repeatable: `--exclude-process surf --exclude-process opera`.
+    /// Given at all, this *replaces* the default list; to count browser
+    /// traffic again (a subscription metered through the web app), set
+    /// `[activity] exclude_processes = []` in config.
+    #[arg(long = "exclude-process")]
+    exclude_processes: Vec<String>,
 
     /// Path to the shared state file written after every fetch cycle (default
     /// `~/.cache/llmedomed/latest.json`, overridable via `LLMEDOMED_STATE_FILE`).
@@ -289,14 +310,17 @@ fn main() -> Result<()> {
         println!("{}", doctor::render(&probes, color));
         // Activity signal: which endpoints resolved and whether the socket
         // dump works on this host, so a silent "never active" is explained.
-        let mut sampler = activity::Sampler::new(
-            registry::activity_targets(&cfg),
-            (cli.active_window.max(0.0) * 1000.0) as u64,
-        );
+        let mut sampler = make_sampler(&cli, &cfg);
+        let peers = sampler.peer_ips();
+        let active = sampler.active_ids();
+        // Read after `active_ids`, which is what attributes the dropped
+        // sockets: the report then explains a provider that looks idle despite
+        // a live socket to one of its endpoints.
+        let excluded: Vec<llmedometer_core::active::ExcludedHit> = sampler.exclusions().to_vec();
         println!();
         println!(
             "{}",
-            doctor::render_activity(&sampler.peer_ips(), &sampler.active_ids(), color)
+            doctor::render_activity(&peers, &active, &excluded, color)
         );
         // Exit non-zero when nothing is working, so scripts can detect it.
         let any_working = probes.iter().any(|p| matches!(p.fetch, Some(Ok(_))));
@@ -341,10 +365,7 @@ fn main() -> Result<()> {
 
     // Socket-level activity sampler: which providers something on this machine
     // is talking to right now. Harness-agnostic; see `activity.rs`.
-    let mut sampler = activity::Sampler::new(
-        registry::activity_targets(&cfg),
-        (cli.active_window.max(0.0) * 1000.0) as u64,
-    );
+    let mut sampler = make_sampler(&cli, &cfg);
 
     if cli.json {
         let mut readings = Vec::new();
@@ -647,6 +668,23 @@ fn term_width() -> usize {
         .unwrap_or(80)
 }
 
+/// Build the activity sampler with the process-exclusion list in effect:
+/// `--exclude-process` beats `[activity] exclude_processes`, and with neither
+/// set, `Sampler::new` applies the built-in browser/webview list.
+fn make_sampler(cli: &Cli, cfg: &Config) -> activity::Sampler {
+    let window_ms = (cli.active_window.max(0.0) * 1000.0) as u64;
+    let targets = registry::activity_targets(cfg);
+    let excluded = if !cli.exclude_processes.is_empty() {
+        Some(cli.exclude_processes.clone())
+    } else {
+        cfg.activity.exclude_processes.clone()
+    };
+    match excluded {
+        Some(names) => activity::Sampler::with_excluded(targets, window_ms, names),
+        None => activity::Sampler::new(targets, window_ms),
+    }
+}
+
 /// Persist the current store plus the active list to the shared state file.
 /// `active` is already ordered by most-recent activity; that order is
 /// preserved so readers' `active[0]` is the provider in use right now.
@@ -680,6 +718,9 @@ fn load_config(path: Option<&std::path::Path>, interval: u64) -> Result<(Config,
             serve: false,
             serve_port: llmedometer_core::config::DEFAULT_SERVE_PORT,
         },
+        // Built-in activity defaults (browser exclusion list, window); a config
+        // file replaces the whole struct when `[activity]` is present.
+        activity: Default::default(),
         providers: Vec::new(),
     };
 

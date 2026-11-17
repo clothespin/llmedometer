@@ -6,6 +6,8 @@
 
 **Changes since the first pass** (commit `873c905`): the Hermes `state.db` activity source is gone, replaced by a harness-agnostic socket-level source (netlink `sock_diag` + `TCP_INFO`); `rusqlite` removed; `--serve` is a pure reader; the state file carries `active`; README rewritten against the code. Findings C5, D6 and the whole of the old §7 are closed; D10 adds findings on the new code.
 
+**Changes since the second pass** (commit `9747810`): the activity source now attributes each candidate socket to its owning process and drops browsers/webviews (mitigation (a) of D10.2, implemented as a deny-list), with `[activity] exclude_processes` / `--exclude-process` to override and a `--doctor` line explaining every drop. Motivated by a live false positive — see D10.2. `Sampler::exclusions`, `active::candidates` and `ExcludedHit` are new; `SocketObs` gained `inode`.
+
 ---
 
 ## 1. Verdict
@@ -18,6 +20,8 @@ The bones are good. The three-layer split (providers → core model → displays
 4. **The extension seam is wider than it should be.** Adding a provider touches ~9 match arms across `registry.rs` (now including `activity_targets`), not one file.
 
 Verified state: all 69 tests pass (59 original + 10 for the activity source); 20 clippy warnings in pre-existing code, none in the new modules; `cargo fmt --check` still reports diffs in older files; `--doctor` reports Anthropic working (7-day 47%) or 429ing, ChatGPT 401, DeepSeek/OpenRouter not detected, and lists the resolved activity endpoints; `--watch` wrote `active: ["anthropic"]` while a Claude session was running and `--serve` served it without credentials.
+
+Re-verified after the owner filter (D10.2): 140 unit tests pass (`cargo test --workspace --lib --bins`), `rustfmt --check` is clean on every file this change touches, and clippy reports nothing new (the two hits it does report in touched files — `config.rs` `impl Default for Config`, `doctor.rs` `human_reset` cast — predate it). The `rate_equivalence` integration test fails in this environment for an unrelated reason: it reads `CARGO_BIN_EXE_llmedomed`, which the harness does not propagate — it fails identically at `HEAD` with this work stashed.
 
 ---
 
@@ -165,12 +169,15 @@ When a 429 keeps the previous reading, `fetched_at` is old but nothing in the co
 The design is right for the stated scope (any harness, no provider cost, local/LAN excluded). Residual issues, none blocking:
 
 - **D10.1 DNS resolution runs on the watch thread.** `Sampler::refresh_peers_if_due` calls `to_socket_addrs` synchronously inside `active_ids`, every 5 min. `getaddrinfo` can block for the resolver timeout (typically 5–30 s) on a flaky network, stalling both the 2 s activity tick and the fetch cycle. Resolve on a helper thread and swap the table atomically, or use a resolver with a timeout.
-- **D10.2 CDN false positives are real for two of four providers.** `chatgpt.com` and `openrouter.ai` resolve to Cloudflare anycast; any other Cloudflare-fronted site on the same edge IP:443 counts as activity. `api.anthropic.com` and `api.deepseek.com` are not shared this way. Mitigations, cheapest first: (a) map the socket inode to the owning PID via `/proc/*/fd` and let the user allow-list process names — this also enables "active: claude, codex" in the dashboard; (b) require two signals, the socket plus a recent change in the provider's own reading; (c) TLS SNI sniffing (needs packet capture; out of scope).
+- **D10.2 CDN false positives — owner filter landed; one residual case.** *Original finding:* `chatgpt.com` and `openrouter.ai` resolve to Cloudflare anycast, so any other Cloudflare-fronted site on the same edge IP:443 counts as activity; suggested mitigations were (a) inode → PID via `/proc/*/fd` with user-configurable process names, (b) require a second signal, (c) TLS SNI sniffing (out of scope).
+  **Landed (a), as a deny-list.** The motivating bug was real and is not limited to Cloudflare-fronted *sites*: `platform.deepseek.com` (web console, not billed against the balance) and `api.deepseek.com` (the metered API) resolve to the **same** CloudFront address — `3.173.21.63` on this machine — so one open console tab pinned "deepseek active" indefinitely. Measured side by side over 78 one-second samples: unfiltered, `deepseek` was active in **66**; with the filter, **0**. The only socket to that IP belonged to `firefox` (pid 4031, exe `/usr/lib/firefox/firefox`).
+  `excluded_owners` maps candidate inodes to `(pid, comm)`, matching on `/proc/<pid>/comm` **and** the `/proc/<pid>/exe` basename — Firefox's children rename their main thread (`Isolated Web Co`, `WebExtensions`, `Socket Process`; only the parent keeps `firefox`), and the exe is what stays honest. Choices worth keeping in mind: a **deny**-list rather than the suggested allow-list, because an allow-list silently loses every unusual-but-real client (`curl` loop, new harness, container bridge); a process whose fds we cannot read (another user's) still counts, so the filter cannot swallow a real client it cannot see; and the `/proc` walk runs only when a socket already matches a provider peer (~10 ms, and nothing on an idle desktop).
+  **Still open:** attribution for *display* ("active: claude, codex" in the dashboard — the machinery now exists in `Sampler::exclusions`/`owners`), and a CDN hit from a **non**-browser process, which no deny-list can see; (b) and (c) remain the answers to that one.
 - **D10.3 Peer table drops entries that DNS stops returning.** Rotating CDN answers mean a long-lived socket opened to an IP that has since aged out of DNS is no longer matched. Keep resolved IPs for a grace period (e.g. 2× the refresh interval) instead of replacing the table wholesale.
 - **D10.4 `dump_sockets` allocates a 64 KiB buffer and opens two netlink sockets per tick.** Fine at 0.5 Hz; reuse them if the tick ever gets faster.
 - **D10.5 Non-Linux is a silent stub.** `active` is always `[]` on macOS/Windows with no warning; `--doctor` should say so. A macOS source could use `proc_pidinfo`/`PROC_PIDLISTFDS`, Windows `GetExtendedTcpTable` — both give peers but not idle times, so the window would have to come from connection age.
 - **D10.6 `own_socket_inodes` excludes only this process.** A second `llmedomed` (say `--once` from a script while the service runs) sees the service's polling sockets as activity for up to 15 s. Usage-endpoint traffic can't be told apart at L4, so the clean fix is for the service to record its own socket inodes in the state file and for other instances to subtract them.
-- **D10.7 Tests touch the live kernel.** `dump_sockets_runs_unprivileged` and `own_sockets_are_excluded` do a real `sock_diag` dump. They pass on any normal Linux user session but fail in a sandbox that blocks `AF_NETLINK` (some CI containers, seccomp). Gate on an env var or `#[ignore]` with a message, and add an offline test that feeds a canned netlink reply through the decode path.
+- **D10.7 Tests touch the live kernel.** `dump_sockets_runs_unprivileged` and `own_sockets_are_excluded` do a real `sock_diag` dump. They pass on any normal Linux user session but fail in a sandbox that blocks `AF_NETLINK` (some CI containers, seccomp). Gate on an env var or `#[ignore]` with a message, and add an offline test that feeds a canned netlink reply through the decode path. The owner-filter tests added later (`socket_inode_only_accepts_socket_fds`, both `excluded_owners_*`) need `/proc` but **not** netlink, so they survive the sandboxes that break those two; `excluded_owners_attributes_the_matching_process` reads its own live socket inode, so it must keep that socket alive — an inode plucked from `own_socket_inodes()` raced with other tests' sockets and failed intermittently.
 
 ---
 
@@ -226,7 +233,7 @@ Coverage is real where it exists, but it clusters around the easy parts. Gaps, i
 | `registry` tests mutate process env (`HOME`, `OPENROUTER_API_KEY`) | Tests run in parallel threads; `real_cfg_without_credential_resolves_to_none` and `resolve_key_missing_errors` race with each other and with any test that reads a credential file. Inject paths/env through `Cfg` instead of globals (and note `std::env::set_var` becomes `unsafe` in edition 2024). |
 | No test for the OpenRouter `/credits` fallback shape | Would have caught C2. Fixture from the docs. |
 | No end-to-end test of the state-file schema | The dashboard JS and any status-bar reader depend on it; a golden JSON test pins it (`active`/`active_window_secs` are now part of that contract). |
-| `core::active` has 14 offline tests; `activity.rs` has 3, two of them live | See D10.7. |
+| `core::active` has 18 offline tests; `activity.rs` has 9, five of them needing `/proc` or a live kernel | See D10.7. |
 
 Consider `httpmock`/`wiremock` for provider tests: fixtures for 200/401/429/5xx per provider, run offline.
 
@@ -268,6 +275,6 @@ The README was rewritten against the code at `67501c5` (flags, config schema, st
 4. **Daemon mode + per-provider backoff + stale age** (O1, D4, D7) — these are what make the systemd install pleasant to live with.
 5. ~~Rewrite the README; replace the Hermes activity source (D6).~~ Done.
 6. **Harden the activity source** (D10.1 DNS off the watch thread, D10.3 grace period, D10.7 test gating) — small changes that remove the ways the new code can misbehave in practice.
-7. Then decide whether `Capabilities`/`Unit`/`Counts` get used or removed (D5), whether the tray grows beyond one Anthropic icon (D8), and whether to add PID/process-name enrichment to the activity signal (D10.2).
+7. Then decide whether `Capabilities`/`Unit`/`Counts` get used or removed (D5), whether the tray grows beyond one Anthropic icon (D8), and whether to surface *which* process is active, not just whether any non-browser one is (D10.2 — the deny-list half is done).
 
 Nothing here argues against the architecture. It argues for finishing the contract the architecture promises.

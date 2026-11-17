@@ -893,6 +893,7 @@ mod activity_tests {
                 }),
                 ProviderCfg::OpenAi(OpenAiCfg::default()),
             ],
+            ..Default::default()
         };
         let t = activity_targets(&cfg);
         assert!(t.contains(&(("anthropic".into(), "api.anthropic.com".into(), 443))));
@@ -907,6 +908,7 @@ mod activity_tests {
         let cfg = Config {
             general: Default::default(),
             providers: vec![ProviderCfg::Inco(IncoCfg::default())],
+            ..Default::default()
         };
         let t = activity_targets(&cfg);
         assert!(t.contains(&(("inco".into(), "api.inco.ai".into(), 443))));

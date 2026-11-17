@@ -13,12 +13,22 @@
 //! endpoint?" (local and LAN endpoints never count as metered activity), and
 //! the join between resolved peers and observed sockets. It does no I/O. The
 //! host-specific half (DNS resolution, the netlink `sock_diag` dump, excluding
-//! our own sockets) lives in the `llmedomed` binary.
+//! our own sockets, and dropping sockets owned by browser/UI processes) lives
+//! in the `llmedomed` binary.
 //!
-//! Known blind spots, by design: traffic via an HTTP proxy or userspace VPN
-//! shows the proxy as the peer; a harness in another network namespace
-//! (container) is invisible; a CDN edge shared with an unrelated site can
-//! produce a false positive. None of these is worse than not having a signal.
+//! The join is deliberately IP-and-port only: a TCP peer carries no hostname,
+//! so a CDN edge shared between providers is the one irreducible ambiguity
+//! (`platform.deepseek.com` and `api.deepseek.com` are the same CloudFront IP,
+//! and any CloudFront customer can land on it). The host half resolves most
+//! of that ambiguity by *owner* rather than name — see
+//! `ExcludedHit` and `DEFAULT_EXCLUDED_PROCESSES` in `llmedomed`'s `activity`
+//! module.
+//!
+//! Remaining blind spots, by design: traffic via an HTTP proxy or userspace
+//! VPN shows the proxy as the peer; a harness in another network namespace
+//! (container) is invisible; a CDN edge shared with an unrelated site owned by
+//! a *non*-browser process can still produce a false positive. None of these
+//! is worse than not having a signal.
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -32,13 +42,20 @@ pub struct PeerEntry {
     pub id: String,
 }
 
-/// One observed TCP socket: its peer and how long ago data last moved on it
-/// (the smaller of last-sent / last-received, in milliseconds).
+/// One observed TCP socket: its peer, how long ago data last moved on it
+/// (the smaller of last-sent / last-received, in milliseconds), and the
+/// kernel socket inode.
+///
+/// `inode` is opaque to this module — it is never used by the join. The
+/// host-specific half maps inode → owning process (`/proc/*/fd`) to drop
+/// browser/UI sockets, which needs the socket to carry its identity out of
+/// the `sock_diag` dump.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SocketObs {
     pub peer: IpAddr,
     pub peer_port: u16,
     pub idle_ms: u64,
+    pub inode: u32,
 }
 
 /// Extract `(host, port)` from an `http(s)://` URL without a URL crate. The
@@ -133,6 +150,49 @@ pub fn is_local_host(host: &str) -> bool {
         Ok(ip) => is_local_ip(&ip),
         Err(_) => false,
     }
+}
+
+/// A socket whose traffic *would* have counted as activity for `provider`
+/// but was dropped because the process owning it is not a metered API client
+/// (a browser, a webview). Emitted by the host half so `--doctor` can explain
+/// a provider that looks idle despite a live socket to its endpoint — the
+/// usual reason being a web-console tab on the same CDN edge as the API host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExcludedHit {
+    pub provider: String,
+    /// `comm` of the owning process, as the kernel reports it.
+    pub process: String,
+    pub pid: u32,
+    pub ip: IpAddr,
+    pub port: u16,
+}
+
+/// Sockets inside the window whose peer matches *some* provider, each paired
+/// with the provider id it would be attributed to. Pure — no I/O.
+///
+/// This is the cheap pre-filter the host half runs before attributing sockets
+/// to processes: when it returns nothing there is no candidate activity, so
+/// no `/proc` walk is needed at all. A socket on an IP shared by two providers
+/// (a CDN edge) appears once per provider, which is what lets the sampler
+/// explain *which* attribution it dropped.
+pub fn candidates<'a>(
+    peers: &'a [PeerEntry],
+    sockets: &'a [SocketObs],
+    window_ms: u64,
+) -> Vec<(&'a SocketObs, &'a str)> {
+    let mut out = Vec::new();
+    for s in sockets {
+        if s.idle_ms > window_ms {
+            continue;
+        }
+        let peer = normalize_ip(s.peer);
+        for p in peers {
+            if p.port == s.peer_port && normalize_ip(p.ip) == peer {
+                out.push((s, p.id.as_str()));
+            }
+        }
+    }
+    out
 }
 
 /// Which provider ids are active: some socket to one of the provider's peers
@@ -309,7 +369,56 @@ mod tests {
             peer: ip(peer),
             peer_port: port,
             idle_ms,
+            inode: 0,
         }
+    }
+
+    fn obs_inode(peer: &str, port: u16, idle_ms: u64, inode: u32) -> SocketObs {
+        SocketObs {
+            peer: ip(peer),
+            peer_port: port,
+            idle_ms,
+            inode,
+        }
+    }
+
+    #[test]
+    fn candidates_lists_in_window_provider_sockets_with_id() {
+        let socks = vec![
+            obs_inode("160.79.104.10", 443, 500, 11), // anthropic, fresh
+            obs_inode("104.18.32.47", 443, 90_000, 12), // stale → not a candidate
+            obs_inode("8.8.8.8", 443, 1, 13),         // not a provider peer
+        ];
+        let p = peers();
+        let c = candidates(&p, &socks, 30_000);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].1, "anthropic");
+        assert_eq!(c[0].0.inode, 11);
+    }
+
+    #[test]
+    fn candidates_lists_shared_ip_once_per_provider() {
+        // One CDN edge claimed by two providers: the same socket is a
+        // candidate for both, so a drop can be attributed to each.
+        let mut peers = peers();
+        peers.push(PeerEntry {
+            ip: ip("104.18.32.47"),
+            port: 443,
+            id: "deepseek".into(),
+        });
+        let socks = vec![obs_inode("104.18.32.47", 443, 10, 7)];
+        let mut ids: Vec<&str> = candidates(&peers, &socks, 30_000)
+            .iter()
+            .map(|(_, id)| *id)
+            .collect();
+        ids.sort();
+        assert_eq!(ids, vec!["deepseek", "openrouter"]);
+    }
+
+    #[test]
+    fn candidates_empty_when_nothing_matches() {
+        let socks = vec![obs_inode("8.8.8.8", 443, 0, 3)];
+        assert!(candidates(&peers(), &socks, 30_000).is_empty());
     }
 
     #[test]

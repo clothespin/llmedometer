@@ -197,10 +197,27 @@ impl ProviderCfg {
     }
 }
 
+/// Activity-signal tuning (`[activity]`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ActivityCfg {
+    /// Process names whose sockets never count as metered activity, matched
+    /// against `/proc/<pid>/comm` (browsers, webviews — see
+    /// `llmedomed::activity::DEFAULT_EXCLUDED_PROCESSES`).
+    ///
+    /// `None` (key absent) uses that built-in list. `Some(list)` replaces it
+    /// outright, so `Some([])` disables owner filtering and browser traffic
+    /// counts again — right for anyone who meters a *subscription* through
+    /// the web app, where the browser really is the metered client.
+    pub exclude_processes: Option<Vec<String>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub general: GeneralCfg,
+    /// Activity-signal tuning.
+    pub activity: ActivityCfg,
     /// Providers to enable and their config.
     pub providers: Vec<ProviderCfg>,
 }
@@ -209,6 +226,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             general: GeneralCfg::default(),
+            activity: ActivityCfg::default(),
             providers: Vec::new(),
         }
     }

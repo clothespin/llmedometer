@@ -82,6 +82,7 @@ The core model never invents a number the provider didn't send. Each provider re
 | `--no-color` | Disable ANSI colour. Colour is also disabled when stdout is not a TTY or `NO_COLOR` is set. (The flag itself is currently a no-op — REVIEW C3; use `NO_COLOR=1`.) |
 | `--state-file <path>` | Where the snapshot is written (default `~/.cache/llmedomed/latest.json`; env `LLMEDOMED_STATE_FILE`). |
 | `--active-window <secs>` | Recency window for the activity signal (default 30). |
+| `--exclude-process <name>` | Replace the process-exclusion list for the activity signal (repeatable). Default: browsers and webviews. `[activity] exclude_processes` in config does the same. |
 | `--serve` | Serve the web dashboard; never touches providers. `--bind` (default `127.0.0.1`), `--port` (default `47842`). |
 | `--tray` | System-tray gauge (needs the `tray` feature). Implies continuous watch. |
 | `--install` | Write, enable and start a systemd *user* unit running `--watch`. `--no-start`, `--unit-name`. |
@@ -127,12 +128,22 @@ Each provider card shows whether that provider is **being used right now**. The 
 Every request to a metered provider is a TCP connection from this machine to that provider's endpoint, and the kernel reports per socket how long ago data last moved (`TCP_INFO`). The watcher:
 
 1. resolves each enabled provider's inference hosts every 5 minutes — `api.anthropic.com`; `chatgpt.com` and `api.openai.com`; `api.deepseek.com`; `openrouter.ai`; plus any configured `base_url`;
-2. every 2 s dumps established TCP sockets via netlink `sock_diag` (unprivileged; its own polling sockets are excluded) and marks a provider active if any socket to one of its endpoints moved data within `--active-window`;
+2. every 2 s dumps established TCP sockets via netlink `sock_diag` (unprivileged; its own polling sockets are excluded), keeps those that moved data within `--active-window`, then drops the ones held by a **browser or webview** — see below;
 3. writes `active` to the state file whenever the set changes.
+
+**Who counts as a client.** A TCP peer carries no hostname, so the join is by IP and port — and CDN edges are shared. `platform.deepseek.com` (the web console, which is not billed against your balance) and `api.deepseek.com` (the metered API) resolve to the *same* CloudFront address, and so can any other CloudFront customer. A browser tab is therefore the classic false positive: a few hundred bytes of keep-alive every tens of seconds is indistinguishable from an inference stream, and it pins the icon for the whole day. Sockets owned by a browser or webview are dropped — matched on `/proc/<pid>/comm` **and** the `/proc/<pid>/exe` basename, because Firefox's children rename themselves to `Isolated Web Co` while their executable stays `/usr/lib/firefox/firefox`. The list is `DEFAULT_EXCLUDED_PROCESSES` in `crates/llmedomed/src/activity.rs`; the `/proc` walk runs only when a socket already looks like provider traffic, and costs ~10 ms when it does. A socket owned by a process the meter cannot read (another user's) still counts, so a real client is never lost to the filter.
+
+Replace the list with `[activity] exclude_processes` (config) or `--exclude-process` (repeatable). `exclude_processes = []` turns filtering off — what you want if you meter a *subscription* through the web app, where the browser genuinely is the metered client. `--doctor` shows what was dropped and by whom:
+
+```
+  deepseek    idle
+    3.173.21.63:443
+    filtered: firefox (pid 4031) → 3.173.21.63:443 — not metered API use
+```
 
 **Never counted:** loopback, RFC 1918 private, link-local, CGNAT (100.64/10), IPv6 ULA/link-local, and `localhost`/`*.local`/`*.lan` hostnames. A `base_url` pointing at a local proxy or a LAN inference box is silently ignored.
 
-**Known blind spots:** traffic through an HTTP proxy or userspace VPN (the proxy is the peer); clients in another network namespace (containers); CDN edges shared with unrelated sites (`chatgpt.com` and `openrouter.ai` are Cloudflare-fronted, so a busy edge can produce a false positive). The signal cannot tell you *which model* is in use. Non-Linux builds always report `active: []`. `llmedomed --doctor` prints the resolved endpoints and whether the socket dump works on your host.
+**Known blind spots:** traffic through an HTTP proxy or userspace VPN (the proxy is the peer); clients in another network namespace (containers); a CDN edge shared with a *non-browser* process — a Python script hitting a site on the same CloudFront address as an API host still counts. The signal cannot tell you *which model* is in use. Non-Linux builds always report `active: []`. `llmedomed --doctor` prints the resolved endpoints, what the filter dropped, and whether the socket dump works on your host.
 
 ## Security: the API guard
 
@@ -167,6 +178,12 @@ refresh_secs = 30
 no_color = false
 serve = false
 serve_port = 47842
+
+[activity]
+# Processes whose sockets are never metered API use. Replaces the built-in
+# browser/webview list; an empty list disables filtering, so browser traffic
+# counts again (right for a subscription metered through the web app).
+# exclude_processes = ["firefox", "chrome", "chromium"]
 
 [[providers]]
 kind = "anthropic"
