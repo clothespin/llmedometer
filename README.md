@@ -23,6 +23,25 @@ Subscription plans meter you against rolling windows (a 5-hour session, a 7-day 
 
 ## Install
 
+### Prebuilt binary
+
+No Rust toolchain required. [Releases](https://github.com/clothespin/llmedometer/releases/latest) publish one tarball per platform:
+
+| Asset | Platform | `--tray` |
+| --- | --- | --- |
+| `llmedomed-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz` | Linux x86-64 (glibc ≥ 2.35) | yes |
+| `llmedomed-vX.Y.Z-aarch64-apple-darwin.tar.gz` | macOS on Apple Silicon | no |
+
+Each release carries a `.sha256` sidecar. The binary is self-contained — the web dashboard, waybar assets, and brand mark are embedded — so it runs from any path:
+
+```sh
+tar -xzf llmedomed-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
+install -m755 llmedomed-v0.1.0-x86_64-unknown-linux-gnu/llmedomed ~/.local/bin/
+llmedomed --doctor
+```
+
+### Build from source
+
 Rust toolchain (edition 2021). Linux is the primary target; the activity signal (below) is Linux-only.
 
 ```sh

@@ -1,0 +1,86 @@
+name: Release
+
+# Build prebuilt binaries so users don't need a Rust toolchain. Triggered by a
+# version tag:  git tag v0.1.0 && git push origin v0.1.0
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # glibc floor: built on the oldest supported hosted runner so the
+          # binary runs on older distros (glibc >= 2.35). OpenSSL 3 links as
+          # libssl.so.3, present on every current distribution.
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            # The tray backend (`tray-icon` + `ksni`) is pure-Rust D-Bus, so
+            # the Linux binary ships `--tray` with no extra system packages.
+            features: tray
+          # Built natively on Apple Silicon; macOS has no D-Bus, so the tray
+          # feature is Linux-only and this build omits it (`--tray` bails with
+          # the documented "rebuild with --features tray" message).
+          - target: aarch64-apple-darwin
+            os: macos-14
+            features: ""
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+      - name: Build
+        run: |
+          cargo build --release --locked --bin llmedomed \
+            --target ${{ matrix.target }} \
+            ${{ matrix.features && format('--features {0}', matrix.features) || '' }}
+      - name: Package
+        run: |
+          bin="target/${{ matrix.target }}/release/llmedomed"
+          name="llmedomed-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          mkdir -p "$name"
+          cp "$bin" LICENSE "$name/"
+          tar -czf "$name.tar.gz" "$name"
+          # Checksums users can verify after download (sha256sum -c).
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: |
+            llmedomed-*.tar.gz
+            llmedomed-*.tar.gz.sha256
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create release
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            --title "llmedometer $GITHUB_REF_NAME" \
+            --generate-notes \
+            dist/llmedomed-*.tar.gz dist/llmedomed-*.tar.gz.sha256
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
