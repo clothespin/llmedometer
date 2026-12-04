@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
@@ -29,15 +29,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      # Warnings are reported inline but do not fail the build yet; the
-      # existing tree has ~30 of them (REVIEW D-series). Flip to
-      # `-- -D warnings` once they are cleared.
-      - run: cargo clippy --all --all-targets --features tray -- --output-format=github
+      # Warnings are reported but do not fail the build yet; the existing tree
+      # has ~30 of them (derivable impls, needless borrows, manual `ok`).
+      # Flip to `-- -D warnings` once they are cleared. (`--output-format`
+      # is not a rustc option — passing it here aborted the job with
+      # `error: Unrecognized option: 'output-format'`.)
+      - run: cargo clippy --all --all-targets --features tray
 
   test:
     name: Test (${{ matrix.features || 'default' }})
@@ -50,7 +52,7 @@ jobs:
         # GTK/libappindicator), so both feature sets build on a stock runner.
         features: ["", "tray"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -71,7 +73,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin
@@ -85,7 +87,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
