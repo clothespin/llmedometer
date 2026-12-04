@@ -47,6 +47,12 @@ mod activity {
         pub fn exclusions(&self) -> &[llmedometer_core::active::ExcludedHit] {
             &[]
         }
+        // O7: kept in sync with the Linux sampler's surface (`--doctor` calls
+        // it) so a non-Linux `cargo check` fails when a method is added to one
+        // side and forgotten on the other.
+        pub fn peer_ips(&self) -> Vec<(String, std::net::IpAddr, u16)> {
+            Vec::new()
+        }
     }
 }
 mod doctor;
@@ -316,7 +322,7 @@ fn main() -> Result<()> {
     // explained rather than merely missing.
     if cli.doctor {
         let color = !cfg.general.no_color && std::io::IsTerminal::is_terminal(&std::io::stdout());
-        let probes = registry::probe(&ctx);
+        let probes = registry::probe(&ctx, &cfg);
         println!("{}", doctor::render(&probes, color));
         // Activity signal: which endpoints resolved and whether the socket
         // dump works on this host, so a silent "never active" is explained.

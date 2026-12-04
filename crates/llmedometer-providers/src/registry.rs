@@ -642,21 +642,38 @@ pub struct Probe {
 /// attempt one real fetch. Used by `--doctor` to report which providers are
 /// working, which are detected-but-failing, and which are not detected at all.
 ///
-/// This is independent of the user's configured provider list: doctor always
+/// This is independent of the user's configured provider *list*: doctor always
 /// reports on the full set of known providers so it can explain *why* a
 /// provider is absent (missing key, expired token, ...) rather than just
 /// showing what happened to be configured.
-pub fn probe(ctx: &FetchContext) -> Vec<Probe> {
+///
+/// O4: for a provider that *is* configured, its `base_url` / `token` /
+/// `credentials_path` overrides still apply — probing the hardcoded default
+/// endpoint reported "working" while the real configured proxy was broken, and
+/// an explicit `token = "…"` was ignored in favor of file lookup.
+pub fn probe(ctx: &FetchContext, cfg: &Config) -> Vec<Probe> {
     let mut out = Vec::new();
-    match AnthropicProvider::resolve_token(&AnthropicCfg::default()) {
+    let a = cfg
+        .providers
+        .iter()
+        .find_map(|p| match p {
+            ProviderCfg::Anthropic(c) => Some(c.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    match AnthropicProvider::resolve_token(&a) {
         Ok(token) => out.push(Probe {
             id: "anthropic",
             display_name: "Anthropic (Claude Max)",
             cred_resolved: true,
             cred_error: None,
             fetch: Some(
-                AnthropicProvider::new(token, None, Some("Anthropic (Claude Max)".to_string()))
-                    .fetch(ctx),
+                AnthropicProvider::new(
+                    token,
+                    a.base_url.clone(),
+                    Some("Anthropic (Claude Max)".to_string()),
+                )
+                .fetch(ctx),
             ),
         }),
         Err(e) => out.push(Probe {
@@ -667,15 +684,28 @@ pub fn probe(ctx: &FetchContext) -> Vec<Probe> {
             fetch: None,
         }),
     }
-    match OpenAiProvider::resolve_creds(&OpenAiCfg::default()) {
+    let o = cfg
+        .providers
+        .iter()
+        .find_map(|p| match p {
+            ProviderCfg::OpenAi(c) => Some(c.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    match OpenAiProvider::resolve_creds(&o) {
         Ok((token, account)) => out.push(Probe {
             id: "openai",
             display_name: "ChatGPT (OpenAI)",
             cred_resolved: true,
             cred_error: None,
             fetch: Some(
-                OpenAiProvider::new(token, account, None, Some("ChatGPT (OpenAI)".to_string()))
-                    .fetch(ctx),
+                OpenAiProvider::new(
+                    token,
+                    account,
+                    o.base_url.clone(),
+                    Some("ChatGPT (OpenAI)".to_string()),
+                )
+                .fetch(ctx),
             ),
         }),
         Err(e) => out.push(Probe {
@@ -686,14 +716,28 @@ pub fn probe(ctx: &FetchContext) -> Vec<Probe> {
             fetch: None,
         }),
     }
-    match DeepSeekProvider::resolve_key(&DeepSeekCfg::default()) {
+    let d = cfg
+        .providers
+        .iter()
+        .find_map(|p| match p {
+            ProviderCfg::DeepSeek(c) => Some(c.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    match DeepSeekProvider::resolve_key(&d) {
         Ok(key) => out.push(Probe {
             id: "deepseek",
             display_name: "DeepSeek",
             cred_resolved: true,
             cred_error: None,
             fetch: Some(
-                DeepSeekProvider::new(key, None, None, Some("DeepSeek".to_string())).fetch(ctx),
+                DeepSeekProvider::new(
+                    key,
+                    d.base_url.clone(),
+                    d.budget_usd,
+                    Some("DeepSeek".to_string()),
+                )
+                .fetch(ctx),
             ),
         }),
         Err(e) => out.push(Probe {
@@ -704,14 +748,28 @@ pub fn probe(ctx: &FetchContext) -> Vec<Probe> {
             fetch: None,
         }),
     }
-    match OpenRouterProvider::resolve_key(&OpenRouterCfg::default()) {
+    let r = cfg
+        .providers
+        .iter()
+        .find_map(|p| match p {
+            ProviderCfg::OpenRouter(c) => Some(c.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    match OpenRouterProvider::resolve_key(&r) {
         Ok(key) => out.push(Probe {
             id: "openrouter",
             display_name: "OpenRouter",
             cred_resolved: true,
             cred_error: None,
             fetch: Some(
-                OpenRouterProvider::new(key, None, None, Some("OpenRouter".to_string())).fetch(ctx),
+                OpenRouterProvider::new(
+                    key,
+                    r.base_url.clone(),
+                    r.budget_usd,
+                    Some("OpenRouter".to_string()),
+                )
+                .fetch(ctx),
             ),
         }),
         Err(e) => out.push(Probe {
@@ -722,13 +780,23 @@ pub fn probe(ctx: &FetchContext) -> Vec<Probe> {
             fetch: None,
         }),
     }
-    match IncoProvider::resolve_key(&IncoCfg::default()) {
+    let i = cfg
+        .providers
+        .iter()
+        .find_map(|p| match p {
+            ProviderCfg::Inco(c) => Some(c.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    match IncoProvider::resolve_key(&i) {
         Ok(key) => out.push(Probe {
             id: "inco",
             display_name: "Inco",
             cred_resolved: true,
             cred_error: None,
-            fetch: Some(IncoProvider::new(key, None, Some("Inco".to_string())).fetch(ctx)),
+            fetch: Some(
+                IncoProvider::new(key, i.base_url.clone(), Some("Inco".to_string())).fetch(ctx),
+            ),
         }),
         Err(e) => out.push(Probe {
             id: "inco",

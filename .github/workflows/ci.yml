@@ -61,6 +61,25 @@ jobs:
       - name: Test
         run: cargo test --all --locked ${{ matrix.features && format('--features {0}', matrix.features) }}
 
+  # O7: the activity sampler is `#[cfg(target_os = "linux")]` (netlink +
+  # /proc), so on macOS/BSD the `active` signal is a stub. Without a compile
+  # job for a non-Linux target those `#[cfg]` arms rot silently and a macOS
+  # user's first build is the one that fails. `cargo check` only — running the
+  # suite needs the Linux-only modules.
+  check-macos:
+    name: Check (aarch64-apple-darwin)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos
+      - run: cargo check --all --locked --target aarch64-apple-darwin
+
   release-build:
     name: Release build
     runs-on: ubuntu-latest
