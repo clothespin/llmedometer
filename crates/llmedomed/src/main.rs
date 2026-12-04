@@ -118,6 +118,13 @@ struct Cli {
     #[arg(long, conflicts_with = "tray", conflicts_with = "json")]
     mini: bool,
 
+    /// Run without printing anything: the state file is still written every
+    /// cycle, but no console view or screen-clear goes to stdout. For a
+    /// systemd unit (`--install` passes it), where a full re-render every 30 s
+    /// — clear code and all — is journal spam nobody reads.
+    #[arg(long, conflicts_with = "json")]
+    quiet: bool,
+
     /// Diagnose all known providers: report working, detected-but-failing, and
     /// not-detected, with reasons and fix hints. Then exit.
     #[arg(long, conflicts_with = "watch")]
@@ -437,6 +444,8 @@ fn main() -> Result<()> {
     // .remove`), not by wiping the map.
     fetch_into(&providers, &ctx, &store, &mut backoff, auto_detected);
     let mut active = sampler.active_order();
+    // O1: remembered so `--quiet` logs only when the active set changes.
+    let mut last_active = active.clone();
     write_state(&store, &active, sampler.window_ms, &state_path);
     // O3: `--json` serializes the *same* `StateFile` the state file holds —
     // the old path ran its own fetch loop, so it used the startup provider
@@ -500,12 +509,25 @@ fn main() -> Result<()> {
         // Publish the snapshot for the lightweight readers (`--serve`,
         // scripts) — they read this file, no network.
         write_state(&store, &active, sampler.window_ms, &state_path);
-        if cli.mini {
+        // O1: nothing goes to stdout unless the view was asked for. Under
+        // `--install` the state file is the output; a screen-clear plus ~10
+        // lines every cycle is journal spam (and `journalctl` stores the
+        // escape codes verbatim).
+        if cli.quiet {
+            // Transitions worth a log line, and nothing else.
+            if active != last_active {
+                eprintln!("llmedomed: active: [{}]", active.join(", "));
+                last_active = active.clone();
+            }
+        } else if cli.mini {
             // Update the single line in place (carriage return, no newline).
             print_view(&store, opts, true, true);
         } else {
-            // Clear the screen for a clean in-place update.
-            print!("\x1b[2J\x1b[H");
+            // Clear the screen only when stdout is a terminal: the codes are
+            // meaningless in a pipe or a journal.
+            if std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+                print!("\x1b[2J\x1b[H");
+            }
             print_view(&store, opts, false, true);
         }
     }

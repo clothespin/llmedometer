@@ -490,7 +490,8 @@ fn with_environment(content: &str, lines: &[String]) -> String {
     out
 }
 
-/// The watch-daemon unit: runs `--watch --no-color` and owns `latest.json`.
+/// The watch-daemon unit: runs `--watch --no-color --quiet` and owns `latest.json`
+/// (O1: no console view in the journal, the state file is the output).
 /// The `ExecStart` binary path, quoted when it contains whitespace so systemd
 /// does not word-split a path like `/home/my name/bin/llmedomed`.
 fn exec_path(bin: &Path) -> String {
@@ -527,7 +528,7 @@ After=default.target\n\
 \n\
 [Service]\n\
 Type=simple\n\
-ExecStart={exec} --watch --no-color\n\
+ExecStart={exec} --watch --no-color --quiet\n\
 WorkingDirectory={home}\n\
 Environment=HOME={home}\n\
 Environment=PATH=/usr/local/bin:/usr/bin:/bin\n\
@@ -828,11 +829,24 @@ mod tests {
     fn watch_unit_points_at_the_binary_and_watch_mode() {
         let bin = Path::new("/home/user/projects/llmedometer/target/release/llmedomed");
         let text = render_watch_unit(bin, "/home/user");
+        // O1: `--quiet` so the journal gets transitions, not a screen-clear
+        // and a full render every cycle.
         assert!(text.contains(
-            "ExecStart=/home/user/projects/llmedometer/target/release/llmedomed --watch --no-color"
+            "ExecStart=/home/user/projects/llmedometer/target/release/llmedomed --watch --no-color --quiet"
         ));
         assert!(text.contains("WorkingDirectory=/home/user"));
         assert!(text.contains("Environment=HOME=/home/user"));
+    }
+
+    #[test]
+    fn watch_unit_does_not_order_on_the_system_network_target() {
+        // O2: `network-online.target` is a system-manager unit; a user unit
+        // ordering it waits on something that never becomes active.
+        let text = render_watch_unit(Path::new("/usr/bin/llmedomed"), "/home/user");
+        assert!(!text.contains("network-online"));
+        assert!(text.contains("After=default.target"));
+        // The watch loop makes no D-Bus call, so no session-bus pin.
+        assert!(!text.contains("DBUS_SESSION_BUS_ADDRESS"));
     }
 
     #[test]

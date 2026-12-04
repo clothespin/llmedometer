@@ -90,6 +90,7 @@ Honesty applies as it does to every other number: a reset time comes from the pr
 | `-w, --watch` | Refresh in place every `--interval` seconds; write the state file each cycle. |
 | `-i, --interval <secs>` | Poll interval (default 30). Provider 429s add exponential backoff on top. |
 | `--mini` | One line per provider, rewritten in place. Combine with `--watch`. |
+| `--quiet` | `--watch` without the console view: state file only, plus a line when the active set changes. What `--install` runs, so the journal stays clean. |
 | `--json` | Print the raw readings as JSON and exit. |
 | `--doctor` | Diagnose every known provider (working / detected-but-failing / not detected, with fix hints) and show the activity-signal endpoints. |
 | `--no-color` | Disable ANSI colour. Colour is also disabled when stdout is not a TTY or `NO_COLOR` is set. (The flag itself is currently a no-op — REVIEW C3; use `NO_COLOR=1`.) |
