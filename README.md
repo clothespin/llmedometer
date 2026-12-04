@@ -62,7 +62,7 @@ With no config file, providers are **auto-detected** from credentials already on
 
 Any of those stores can be named explicitly instead of searched, with `credentials_path` in config (or `LLMEDOMED_AUTH_FILE` for the whole search): pointing at a file that has no usable entry is an error, not a silent fall back to the search. `--doctor` reports which sources were tried when nothing is found.
 
-In long-running modes credentials are re-read every cycle, so a token refresh, login or logout is picked up without a restart. A provider whose credential fails auth is dropped from the live view until the credential changes (REVIEW C7 covers the explicit-config case).
+In long-running modes credentials are re-read every cycle, so a token refresh, login or logout is picked up without a restart. A provider whose auto-detected credential fails auth is dropped from the live view until the credential changes; an explicitly-configured provider stays visible as degraded.
 
 ## What a meter means
 
@@ -93,7 +93,7 @@ Honesty applies as it does to every other number: a reset time comes from the pr
 | `--quiet` | `--watch` without the console view: state file only, plus a line when the active set changes. What `--install` runs, so the journal stays clean. |
 | `--json` | Print the raw readings as JSON and exit. |
 | `--doctor` | Diagnose every known provider (working / detected-but-failing / not detected, with fix hints) and show the activity-signal endpoints. |
-| `--no-color` | Disable ANSI colour. Colour is also disabled when stdout is not a TTY or `NO_COLOR` is set. (The flag itself is currently a no-op — REVIEW C3; use `NO_COLOR=1`.) |
+| `--no-color` | Disable ANSI colour. Colour is also disabled when stdout is not a TTY or `NO_COLOR` is set. |
 | `--state-file <path>` | Where the snapshot is written (default `~/.cache/llmedomed/latest.json`; env `LLMEDOMED_STATE_FILE`). |
 | `--active-window <secs>` | Recency window for the activity signal (default 30). |
 | `--exclude-process <name>` | Replace the process-exclusion list for the activity signal (repeatable). Default: browsers and webviews. `[activity] exclude_processes` in config does the same. |
@@ -268,9 +268,9 @@ Design rules the code follows:
 
 ### Adding a provider
 
-1. Add a `ProviderCfg` variant in `core/config.rs`.
+1. Add a `ProviderCfg` variant in `core/config.rs` (`#[serde(rename = "<id>")]`).
 2. Write `providers/src/<name>.rs` implementing `Provider` (`id`, `name`, `capabilities`, `fetch`) with a pure `parse_*` function and unit tests on real response fixtures.
-3. Wire it into `registry.rs`: `from_config`, the `LiveProvider` impl, `resolve_cfg`, `credential_material`, `provider_id`, `display_name`, `probe`, `auto_detect`, `activity_targets`, and the doctor hints. (Collapsing these into one descriptor per provider is on the to-do list — see `REVIEW.md` D1.)
+3. Add one row to the `KINDS` table in `registry.rs` (`build`/`resolve`/`material`/`base_url`/`default_cfg`/`detect`/`hosts`/hints) and one arm to `kind_for`. `from_config`, `auto_detect`, `probe`, the live cycles, the auth gate, and `--doctor` all read the table — no other dispatch site changes.
 
 No display changes are needed.
 
@@ -281,12 +281,12 @@ No display changes are needed.
 ## Development
 
 ```sh
-cargo test --workspace                          # 69 tests, all offline except the sock_diag smoke test
+cargo test --workspace                          # the suite is offline; only the sock_diag smoke test is #[ignore]
 cargo test --workspace --features llmedomed/tray
 cargo clippy --workspace --all-features
 ```
 
-`REVIEW.md` holds the current design/code review with open findings and a suggested order of work.
+[`docs/PROVIDERS.md`](docs/PROVIDERS.md) documents each provider's endpoint, the exact JSON fields its parser reads, and what an absent field means.
 
 ## Status
 
