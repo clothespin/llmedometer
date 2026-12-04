@@ -775,19 +775,19 @@ mod tests {
 
     #[test]
     fn watch_unit_points_at_the_binary_and_watch_mode() {
-        let bin = Path::new("/home/ian/projects/llmedometer/target/release/llmedomed");
-        let text = render_watch_unit(bin, "/home/ian");
+        let bin = Path::new("/home/user/projects/llmedometer/target/release/llmedomed");
+        let text = render_watch_unit(bin, "/home/user");
         assert!(text.contains(
-            "ExecStart=/home/ian/projects/llmedometer/target/release/llmedomed --watch --no-color"
+            "ExecStart=/home/user/projects/llmedometer/target/release/llmedomed --watch --no-color"
         ));
-        assert!(text.contains("WorkingDirectory=/home/ian"));
-        assert!(text.contains("Environment=HOME=/home/ian"));
+        assert!(text.contains("WorkingDirectory=/home/user"));
+        assert!(text.contains("Environment=HOME=/home/user"));
     }
 
     #[test]
     fn watch_unit_is_a_valid_user_unit_shape() {
         let bin = Path::new("/usr/bin/llmedomed");
-        let text = render_watch_unit(bin, "/home/ian");
+        let text = render_watch_unit(bin, "/home/user");
         assert!(text.starts_with("[Unit]\n"));
         assert!(text.contains("\n[Service]\n"));
         assert!(text.contains("\n[Install]\n"));
@@ -800,7 +800,7 @@ mod tests {
     #[test]
     fn rate_unit_runs_the_binary_rate_mode() {
         let bin = Path::new("/usr/bin/llmedomed");
-        let text = render_rate_unit(bin, "/home/ian");
+        let text = render_rate_unit(bin, "/home/user");
         assert!(text.contains("ExecStart=/usr/bin/llmedomed --rate"));
         assert!(text.contains("WantedBy=default.target"));
         assert!(text.contains("Restart=on-failure"));
@@ -809,7 +809,7 @@ mod tests {
     #[test]
     fn alert_units_run_the_binary_alert_mode_and_timer() {
         let bin = Path::new("/usr/bin/llmedomed");
-        let text = render_alert_unit(bin, "/home/ian");
+        let text = render_alert_unit(bin, "/home/user");
         assert!(text.contains("ExecStart=/usr/bin/llmedomed --alert"));
         assert!(text.contains("Type=oneshot"));
         assert!(text.contains("WantedBy=timers.target"));
@@ -823,7 +823,7 @@ mod tests {
     #[test]
     fn tray_unit_runs_tray_mode_under_graphical_session() {
         let bin = Path::new("/usr/bin/llmedomed");
-        let text = render_tray_unit(bin, "/home/ian");
+        let text = render_tray_unit(bin, "/home/user");
         assert!(text.contains("ExecStart=/usr/bin/llmedomed --tray --no-color"));
         assert!(text.contains("WantedBy=graphical-session.target"));
         assert!(text.contains("After=graphical-session.target"));
@@ -902,7 +902,7 @@ mod credentials {
             vec!["INCO_API_KEY", "OPENROUTER_API_KEY", "DEEPSEEK_API_KEY"]
         );
 
-        let rendered = render_watch_unit(Path::new("/usr/local/bin/llmedomed"), "/home/ian");
+        let rendered = render_watch_unit(Path::new("/usr/local/bin/llmedomed"), "/home/user");
         let merged = with_environment(&rendered, &keep);
         for line in &keep {
             assert!(
@@ -910,7 +910,7 @@ mod credentials {
                 "{line} must survive:\n{merged}"
             );
         }
-        assert!(merged.contains("Environment=HOME=/home/ian"));
+        assert!(merged.contains("Environment=HOME=/home/user"));
         assert!(merged.contains("Environment=PATH="));
         // Every injected line lands inside [Service], before ExecStart's section
         // ends, so systemd actually applies it.
@@ -1013,7 +1013,7 @@ mod credentials {
         let _env = env_guard();
         let existing = "[Service]\nEnvironment=DEEPSEEK_API_KEY=stale\n[Install]\n";
         let keep = environment_lines(existing);
-        let rendered = render_watch_unit(Path::new("/bin/x"), "/home/ian");
+        let rendered = render_watch_unit(Path::new("/bin/x"), "/home/user");
         let merged = with_environment(
             &rendered,
             &[
@@ -1036,7 +1036,7 @@ mod credentials {
     #[test]
     fn merge_is_a_no_op_when_there_is_nothing_new() {
         let _env = env_guard();
-        let rendered = render_watch_unit(Path::new("/bin/x"), "/home/ian");
+        let rendered = render_watch_unit(Path::new("/bin/x"), "/home/user");
         assert_eq!(with_environment(&rendered, &[]), rendered);
         // A line that duplicates an existing name changes nothing either.
         assert_eq!(
@@ -1064,7 +1064,7 @@ mod credentials {
         // silently change file permissions for users who never stored a key in
         // a unit — and the check would stop meaning "this file has a secret".
         let _env = env_guard();
-        let unit = render_watch_unit(Path::new("/bin/llmedomed"), "/home/ian");
+        let unit = render_watch_unit(Path::new("/bin/llmedomed"), "/home/user");
         assert!(
             unit.contains("Environment="),
             "the template is expected to set HOME/PATH: {unit}"
@@ -1135,7 +1135,7 @@ mod credentials {
 
         std::env::set_var("DEEPSEEK_API_KEY", "sk-sp-perm-test");
         let with_env = with_environment(
-            &render_watch_unit(Path::new("/bin/llmedomed"), "/home/ian"),
+            &render_watch_unit(Path::new("/bin/llmedomed"), "/home/user"),
             &forwarded_credential_env(),
         );
         assert!(
@@ -1148,7 +1148,7 @@ mod credentials {
         let template = dir.join("template.service");
         write_unit_file(
             &template,
-            &render_watch_unit(Path::new("/bin/llmedomed"), "/home/ian"),
+            &render_watch_unit(Path::new("/bin/llmedomed"), "/home/user"),
         )
         .unwrap();
 
@@ -1182,7 +1182,7 @@ mod credentials {
         let dir = scratch("doctor-shape");
         std::env::set_var("DEEPSEEK_API_KEY", "sk-sp-doctor-shape");
         let merged = with_environment(
-            &render_watch_unit(Path::new("/bin/llmedomed"), "/home/ian"),
+            &render_watch_unit(Path::new("/bin/llmedomed"), "/home/user"),
             &forwarded_credential_env(),
         );
         let parsed = environment_lines(&merged);

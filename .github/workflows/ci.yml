@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  fmt:
+    name: Format
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # Warnings are reported inline but do not fail the build yet; the
+      # existing tree has ~30 of them (REVIEW D-series). Flip to
+      # `-- -D warnings` once they are cleared.
+      - run: cargo clippy --all --all-targets --features tray -- --output-format=github
+
+  test:
+    name: Test (${{ matrix.features || 'default' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # `tray` pulls in `tray-icon` with the `ksni` backend (pure D-Bus, no
+        # GTK/libappindicator), so both feature sets build on a stock runner.
+        features: ["", "tray"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.features }}
+      # The suite is hermetic: provider tests run on captured fixtures and the
+      # server tests bind 127.0.0.1:0, so no provider credentials or network
+      # access are required. `--locked` pins the committed Cargo.lock.
+      - name: Test
+        run: cargo test --all --locked ${{ matrix.features && format('--features {0}', matrix.features) }}
+
+  release-build:
+    name: Release build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+      - run: cargo build --release --locked --bin llmedomed
+      # The waybar integration ships the release binary's `--rate-step` mode to
+      # a Python driver and asserts field-for-field equivalence with the
+      # legacy `llmedo_rate.py`, so exercise the optimized build too.
+      - run: cargo test --release --locked -p llmedomed --test rate_equivalence

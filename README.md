@@ -1,5 +1,7 @@
 # llmedometer
 
+[![CI](https://github.com/clothespin/llmedometer/actions/workflows/ci.yml/badge.svg)](https://github.com/clothespin/llmedometer/actions/workflows/ci.yml)
+
 At-a-glance usage meter for subscription and prepaid LLM providers: how much of each rolling window you've used, how much balance is left, when it resets, and whether anything on this machine is talking to the provider **right now**. Console, one-line mini view, system-tray gauge, and a loopback web dashboard — all fed by one small daemon.
 
 Providers: **Anthropic** (Claude Pro/Max), **OpenAI** (ChatGPT Plus/Pro via the Codex CLI login), **DeepSeek** (prepaid balance), **OpenRouter** (credits / per-key limit).
@@ -24,7 +26,7 @@ Subscription plans meter you against rolling windows (a 5-hour session, a 7-day 
 Rust toolchain (edition 2021). Linux is the primary target; the activity signal (below) is Linux-only.
 
 ```sh
-git clone <this repo> && cd llmedometer
+git clone https://github.com/clothespin/llmedometer.git && cd llmedometer
 cargo build --release                       # console, mini, serve, doctor, install
 cargo build --release --features tray       # + system-tray gauge (StatusNotifierItem)
 install -m755 target/release/llmedomed ~/.local/bin/
@@ -287,4 +289,15 @@ cargo clippy --workspace --all-features
 
 ## Status
 
-Working and in daily use on Linux/Wayland: Anthropic verified live; OpenAI, DeepSeek and OpenRouter parsers unit-tested against captured responses; socket activity signal verified live. Endpoints researched September 2026. Licence: MIT OR Apache-2.0.
+Working and in daily use on Linux/Wayland: Anthropic verified live; OpenAI, DeepSeek and OpenRouter parsers unit-tested against captured responses; socket activity signal verified live. Endpoints researched September 2026.
+
+## License
+
+MIT (see [LICENSE](LICENSE)). The bundled provider brand marks come from the
+MIT-licensed [theSVG](https://thesvg.org/) library and their trademarks belong
+to their respective owners — see [assets/LICENCE-thesvg.txt](assets/LICENCE-thesvg.txt).
+
+llmedometer reads your accounts with your own credentials and sends them only
+to the endpoints listed in `llmedometer-core/src/guard.rs`; anything else
+panics before it leaves the process. See [SECURITY.md](SECURITY.md) for the
+threat model.
