@@ -31,12 +31,20 @@ jobs:
             # The tray backend (`tray-icon` + `ksni`) is pure-Rust D-Bus, so
             # the Linux binary ships `--tray` with no extra system packages.
             features: tray
-          # Built natively on Apple Silicon; macOS has no D-Bus, so the tray
-          # feature is Linux-only and this build omits it (`--tray` bails with
-          # the documented "rebuild with --features tray" message).
-          - target: aarch64-apple-darwin
-            os: macos-14
-            features: ""
+          # Native ARM build (`ubuntu-24.04-arm`, free for public repos) - no
+          # cross-linker or vendored OpenSSL needed, and the same `--tray`
+          # support as x86-64. glibc floor is that image's (>= 2.39).
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            features: tray
+          # No macOS asset yet: hosted macOS runners are not allocable to this
+          # account (`Build (aarch64-apple-darwin)` cancels after ~1s with 0
+          # steps). The source build stays guarded by CI's `check-macos` job
+          # (`cargo check --target aarch64-apple-darwin`, which needs no macOS
+          # runner); re-add this row once runner minutes are available.
+          # - target: aarch64-apple-darwin
+          #   os: macos-14
+          #   features: ""
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable

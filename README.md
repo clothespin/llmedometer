@@ -30,7 +30,7 @@ No Rust toolchain required. [Releases](https://github.com/clothespin/llmedometer
 | Asset | Platform | `--tray` |
 | --- | --- | --- |
 | `llmedomed-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz` | Linux x86-64 (glibc ≥ 2.35) | yes |
-| `llmedomed-vX.Y.Z-aarch64-apple-darwin.tar.gz` | macOS on Apple Silicon | no |
+| `llmedomed-vX.Y.Z-aarch64-unknown-linux-gnu.tar.gz` | Linux ARM64 (glibc ≥ 2.39) | yes |
 
 Each release carries a `.sha256` sidecar. The binary is self-contained — the web dashboard, waybar assets, and brand mark are embedded — so it runs from any path:
 
