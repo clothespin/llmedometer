@@ -4,6 +4,7 @@ description = "System-tray gauge display module for llmedometer (one gauge per p
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 llmedometer-core = { workspace = true }

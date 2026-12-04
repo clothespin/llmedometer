@@ -272,49 +272,99 @@ pub fn not_found_help(provider: &str, env_var: &str) -> String {
 /// Process-environment lock shared by every test that mutates env vars.
 /// See [`sandbox`] in the test module for why this is load-bearing.
 #[cfg(test)]
-static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Take [`ENV_LOCK`] for the duration of a test that reads or mutates the
+/// process environment.
+///
+/// `HOME` and the provider key vars are process-global, and `cargo test` runs
+/// every module's tests on threads of one process: without this, one test's
+/// `remove_var` lands in the middle of another test's resolution and both
+/// results are meaningless (a flaky suite that cannot be trusted to prove the
+/// credential logic). Held for the whole test, handed back by [`sandbox`].
+#[cfg(test)]
+pub(crate) fn env_guard() -> std::sync::MutexGuard<'static, ()> {
+    ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The environment of one credential test: [`ENV_LOCK`] held for its whole
+/// lifetime, a private `HOME`, and every variable a resolver reads cleared.
+///
+/// On drop each touched variable is restored to the value it had before the
+/// sandbox existed, so a test that points `XDG_DATA_HOME` (or `HOME`) at its
+/// own store cannot leak that pointer into a sibling test that takes the lock
+/// afterwards — which would otherwise make the neighbour resolve against a
+/// file it never asked for, or fail to find one it expects.
+#[cfg(test)]
+pub(crate) struct EnvSandbox {
+    _env: std::sync::MutexGuard<'static, ()>,
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+/// The variables `sandbox` owns: cleared on entry, restored on drop. Every
+/// name a resolver reads belongs here, or a developer's real login leaks into
+/// a test that means to prove the opposite.
+#[cfg(test)]
+const SANDBOX_VARS: [&str; 10] = [
+    "HOME",
+    "XDG_DATA_HOME",
+    "XDG_CONFIG_HOME",
+    AUTH_FILE_ENV,
+    "ANTHROPIC_OAUTH_TOKEN",
+    "OPENAI_ACCESS_TOKEN",
+    "OPENAI_ACCOUNT_ID",
+    "DEEPSEEK_API_KEY",
+    "OPENROUTER_API_KEY",
+    "INCO_API_KEY",
+];
+
+/// A fresh sandbox, unique per call so parallel tests never share (or wipe)
+/// one directory. Returns the `HOME` to write stores into and the guard that
+/// holds the lock and restores the environment; bind the guard to a `_env`
+/// that outlives the assertions.
+#[cfg(test)]
+pub(crate) fn sandbox(label: &str) -> (PathBuf, EnvSandbox) {
+    let _env = env_guard();
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let home = std::env::temp_dir().join(format!(
+        "llmedomed_creds_{}_{label}_{n}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    let saved: Vec<(&'static str, Option<std::ffi::OsString>)> = SANDBOX_VARS
+        .iter()
+        .map(|k| (*k, std::env::var_os(k)))
+        .collect();
+    for k in SANDBOX_VARS {
+        std::env::remove_var(k);
+    }
+    std::env::set_var("HOME", &home);
+    // A leftover key in the shell would short-circuit `resolve_api_key` before
+    // the store is ever consulted, silently testing nothing.
+    (home, EnvSandbox { _env, saved })
+}
+
+#[cfg(test)]
+impl Drop for EnvSandbox {
+    fn drop(&mut self) {
+        for (key, value) in self.saved.iter() {
+            match value {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::deepseek::DeepSeekProvider;
     use llmedometer_core::config::DeepSeekCfg;
-
-    /// Serialise the tests that mutate the process environment.
-    ///
-    /// `HOME` and the provider key vars are process-global, and `cargo test`
-    /// runs tests on threads: without this, one test's `remove_var` lands in
-    /// the middle of another test's resolution and both results are meaningless
-    /// (a flaky suite that cannot be trusted to prove the credential logic).
-    /// Held for the whole test, handed back by [`sandbox`].
-    fn env_guard() -> std::sync::MutexGuard<'static, ()> {
-        ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    /// Fresh temp HOME so discovery can't see the developer's real stores, and
-    /// can't be seen by a sibling test. Unique per call so parallel sandboxes
-    /// never share (or wipe) one directory.
-    fn sandbox(label: &str) -> (PathBuf, std::sync::MutexGuard<'static, ()>) {
-        let guard = env_guard();
-        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!(
-            "llmedomed_creds_{}_{label}_{n}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::env::set_var("HOME", &dir);
-        std::env::remove_var(AUTH_FILE_ENV);
-        // A leftover key in the shell would short-circuit `resolve_api_key`
-        // before the store is ever consulted, silently testing nothing.
-        for var in ["DEEPSEEK_API_KEY", "OPENROUTER_API_KEY", "INCO_API_KEY"] {
-            std::env::remove_var(var);
-        }
-        (dir, guard)
-    }
 
     fn write_auth(home: &Path, body: &str) -> PathBuf {
         let p = home.join(".pi").join("agent").join("auth.json");
@@ -753,6 +803,16 @@ mod tests {
         // host only: aimed at OpenRouter it would reach an authorised host at a
         // path the guard does not list — a panic in the watch loop rather than
         // this clean refusal.
+        //
+        // The key comes from a sandbox store, not the developer's real login:
+        // resolution reads the process-global `HOME`, so a sibling test's
+        // sandbox would otherwise race this one (and a clean CI machine, which
+        // has no `~/.pi/agent/auth.json`, would fail to find a key to refuse).
+        let (home, _env) = sandbox("a_store_key_is_refused_for_another_providers_host");
+        write_auth(
+            &home,
+            r#"{"deepseek": {"type": "api_key", "key": "sk-test-deepseek"}}"#,
+        );
         let err = resolve_api_key(
             "deepseek",
             "DEEPSEEK_API_KEY",

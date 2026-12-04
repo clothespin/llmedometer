@@ -149,6 +149,11 @@ mod tests {
 
     #[test]
     fn missing_key_is_auth_error() {
+        // `ENV_LOCK` (via `creds::env_guard`): the key vars are process-global
+        // and `cargo test` runs every module's tests on one process's threads,
+        // so an un-locked `remove_var` here can race a sibling test that
+        // expects its own key to still be set.
+        let _env = crate::creds::env_guard();
         std::env::remove_var("INCO_API_KEY");
         let cfg = IncoCfg::default();
         assert!(matches!(
@@ -174,6 +179,7 @@ mod tests {
 
     #[test]
     fn empty_key_filter_treated_as_missing() {
+        let _env = crate::creds::env_guard();
         let cfg = IncoCfg {
             api_key: Some("   ".into()),
             ..Default::default()

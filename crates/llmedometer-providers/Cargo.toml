@@ -4,6 +4,7 @@ description = "Provider backends for llmedometer (Anthropic, OpenAI, DeepSeek)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 llmedometer-core = { workspace = true }

@@ -721,17 +721,11 @@ mod tests {
     /// not configured" state the live loop relies on to drop a provider.
     #[test]
     fn real_cfg_without_credential_resolves_to_none() {
-        // Point HOME at an empty dir so file-based resolution finds nothing, and
-        // clear the env vars the resolvers read.
-        let empty = std::env::temp_dir().join("llmedomed_live_none_test");
-        std::fs::create_dir_all(&empty).unwrap();
-        std::env::set_var("HOME", empty.to_str().unwrap());
-        std::env::remove_var("ANTHROPIC_OAUTH_TOKEN");
-        std::env::remove_var("OPENAI_ACCESS_TOKEN");
-        std::env::remove_var("OPENAI_ACCOUNT_ID");
-        std::env::remove_var("DEEPSEEK_API_KEY");
-        std::env::remove_var("OPENROUTER_API_KEY");
-        std::env::remove_var("INCO_API_KEY");
+        // `creds::sandbox` is the shared hermetic environment: `ENV_LOCK` held
+        // for the whole test, `HOME` pointed at an empty dir, every var a
+        // resolver reads cleared (and restored on drop), so neither a
+        // developer's real login nor a sibling test's sandbox can leak in.
+        let (_empty, _env) = crate::creds::sandbox("real_cfg_without_credential");
 
         let anthropic = AnthropicCfg::default();
         let openai = OpenAiCfg::default();

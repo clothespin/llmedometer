@@ -413,6 +413,9 @@ mod tests {
 
     #[test]
     fn resolve_key_missing_errors() {
+        // `ENV_LOCK` (via `creds::env_guard`): the key vars are process-global
+        // and `cargo test` runs every module's tests on one process's threads.
+        let _env = crate::creds::env_guard();
         let cfg = OpenRouterCfg::default();
         std::env::remove_var("OPENROUTER_API_KEY");
         assert!(OpenRouterProvider::resolve_key(&cfg).is_err());
