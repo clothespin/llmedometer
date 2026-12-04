@@ -216,8 +216,42 @@ pub fn tooltip(r: &MeterReading) -> String {
 /// The reading to drive the single tray icon: the first provider in the list.
 /// (Multi-provider tray icons are a future milestone; the tooltip still
 /// summarizes all providers.)
+/// The reading the tray icon represents.
+///
+/// D8: the store snapshot is id-sorted, so `first()` was *always* Anthropic
+/// when present — the one gauge on the panel showed the alphabetically-first
+/// provider rather than the one the user should be watching. Picks the worst
+/// status (unknown > rate_limited > warning > active), tie-broken by the
+/// highest window fill, matching how `StateFile::headline` chooses, so the
+/// tray and the dashboard agree. A stable sort keeps the id order as the final
+/// tiebreak, so the icon never jitters between equals.
 pub fn primary(readings: &[MeterReading]) -> Option<&MeterReading> {
-    readings.first()
+    let rank = |s: Status| match s {
+        Status::Unknown => 0,
+        Status::RateLimited => 1,
+        Status::Warning => 2,
+        Status::Active => 3,
+    };
+    readings
+        .iter()
+        .enumerate()
+        .min_by(|(ia, a), (ib, b)| {
+            rank(a.status)
+                .cmp(&rank(b.status))
+                // Highest fill first (f64 is not `Ord`, so `total_cmp`); an exact
+                // tie keeps the earlier id, so the choice stays stable.
+                .then_with(|| fill_of(b).total_cmp(&fill_of(a)))
+                // `min_by` returns the *first* minimum, so equal keys resolve to
+                // the lower index — no jitter between equals.
+                .then_with(|| ia.cmp(ib))
+        })
+        .map(|(_, r)| r)
+}
+
+/// The headline fill percentage used for tie-breaking (0.0 when the provider
+/// reports no window).
+fn fill_of(r: &MeterReading) -> f64 {
+    r.headline_window().map(|w| w.used_fraction).unwrap_or(0.0)
 }
 
 #[cfg(feature = "tray")]
@@ -288,6 +322,41 @@ mod tests {
             notes: vec![],
             capabilities: Capabilities::default(),
         }
+    }
+
+    fn named(id: &str, status: Status, frac: f64) -> MeterReading {
+        let mut r = reading(frac, true);
+        r.provider = id.to_string();
+        r.status = status;
+        r
+    }
+
+    #[test]
+    fn primary_picks_the_worst_status_not_the_first_id() {
+        // D8: the snapshot is id-sorted, so `first()` was always Anthropic.
+        let rs = [
+            named("anthropic", Status::Active, 10.0),
+            named("openai", Status::RateLimited, 5.0),
+            named("deepseek", Status::Warning, 90.0),
+        ];
+        assert_eq!(primary(&rs).unwrap().provider, "openai");
+    }
+
+    #[test]
+    fn primary_breaks_status_ties_by_highest_fill() {
+        let rs = [
+            named("anthropic", Status::Warning, 30.0),
+            named("openai", Status::Warning, 85.0),
+        ];
+        assert_eq!(primary(&rs).unwrap().provider, "openai");
+        // An exact tie resolves to the earlier id, so the icon never jitters.
+        let rs = [named("anthropic", Status::Warning, 85.0), named("openai", Status::Warning, 85.0)];
+        assert_eq!(primary(&rs).unwrap().provider, "anthropic");
+    }
+
+    #[test]
+    fn primary_of_empty_is_none() {
+        assert!(primary(&[]).is_none());
     }
 
     #[test]

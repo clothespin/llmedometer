@@ -24,9 +24,23 @@ pub fn run(
 ) -> Result<()> {
     let interval = Duration::from_secs(refresh_secs.max(1));
     let mut backoff: HashMap<String, u32> = HashMap::new();
+    // D4: per-provider "don't fetch before" deadlines, armed by
+    // `cycle_readings` from each provider's own counter.
+    let mut next_due: HashMap<String, std::time::Instant> = HashMap::new();
 
     // Initial live cycle (re-resolves credentials + fetches).
-    let readings = cycle_readings(cfg, auto, ctx, &mut backoff, gate);
+    let mut last: HashMap<String, MeterReading> = HashMap::new();
+    let readings = cycle_readings(
+        cfg,
+        interval,
+        auto,
+        ctx,
+        &mut backoff,
+        &mut next_due,
+        &last,
+        gate,
+    );
+    remember(&mut last, &readings);
     let primary = llmedometer_tray::primary(&readings)
         .ok_or_else(|| anyhow::anyhow!("no readings to show in the tray"))?;
 
@@ -43,19 +57,24 @@ pub fn run(
     );
 
     loop {
-        // Per-provider backoff after a rate-limit (the usage endpoint 429s
-        // aggressively and stays 429 for a long time — see the README note).
-        let mut wait = interval;
-        for n in backoff.values() {
-            let n = *n;
-            let extra = Duration::from_secs(30u64.saturating_mul(1u64 << (n.min(5))));
-            if extra > wait {
-                wait = extra;
-            }
-        }
+        // D4: sleep only until the *earliest* provider is due. Taking the
+        // maximum over every provider's backoff meant one 429 (the Anthropic
+        // usage endpoint stays 429 for a long time — see the README note)
+        // froze the gauge for every other provider.
+        let wait = next_wait(interval, &next_due);
         std::thread::sleep(wait);
 
-        let readings = cycle_readings(cfg, auto, ctx, &mut backoff, gate);
+        let readings = cycle_readings(
+            cfg,
+            interval,
+            auto,
+            ctx,
+            &mut backoff,
+            &mut next_due,
+            &last,
+            gate,
+        );
+        remember(&mut last, &readings);
         if let Some(r) = llmedometer_tray::primary(&readings) {
             if let Err(e) = runtime.update(r) {
                 // A transient tray glitch shouldn't kill the loop; log and continue.
@@ -70,30 +89,80 @@ pub fn run(
 /// limits still bump the backoff map for the loop's wait time.
 fn cycle_readings(
     cfg: &Config,
+    interval: Duration,
     auto: bool,
     ctx: &FetchContext,
     backoff: &mut HashMap<String, u32>,
+    next_due: &mut HashMap<String, std::time::Instant>,
+    last: &HashMap<String, MeterReading>,
     gate: &mut AuthGate,
 ) -> Vec<MeterReading> {
+    let now = std::time::Instant::now();
+    let due = |id: &str| next_due.get(id).map(|t| *t <= now).unwrap_or(true);
     let readings = if auto {
-        registry::live_auto_readings(ctx, gate)
+        registry::live_auto_readings(ctx, gate, due)
     } else {
-        registry::live_readings(cfg, ctx, gate)
+        registry::live_readings(cfg, ctx, gate, due)
     };
-    readings
-        .into_iter()
-        .map(|(id, lr)| match lr {
+    let mut out: Vec<MeterReading> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for (id, lr) in readings {
+        match lr {
             LiveReading::Ok(r) => {
-                backoff.insert(id, 0);
-                r
+                backoff.insert(id.clone(), 0);
+                seen.push(id);
+                out.push(r);
             }
             LiveReading::Degraded { reading, error } => {
                 if matches!(error, ProviderError::RateLimited(_)) {
-                    let n = backoff.get(&reading.provider).copied().unwrap_or(0);
-                    backoff.insert(reading.provider.clone(), (n + 1).min(6));
+                    let n = backoff.get(&id).copied().unwrap_or(0);
+                    backoff.insert(id.clone(), (n + 1).min(6));
                 }
-                reading
+                seen.push(id);
+                out.push(reading);
             }
-        })
-        .collect()
+            LiveReading::Deferred => {
+                // Inside this provider's own window: re-emit the previous
+                // reading so the gauge keeps showing it, deadline unchanged.
+                if let Some(prev) = last.get(&id) {
+                    out.push(prev.clone());
+                }
+                seen.push(id);
+            }
+            LiveReading::AuthFailed { .. } => unreachable!(),
+        }
+    }
+    // Arm each fetched provider's next deadline from its own counter (D4).
+    for id in &seen {
+        let n = backoff.get(id).copied().unwrap_or(0);
+        let wait = if n == 0 {
+            interval
+        } else {
+            Duration::from_secs(30u64.saturating_mul(1u64 << n.min(5)))
+        };
+        next_due.insert(id.clone(), now + wait);
+    }
+    next_due.retain(|id, _| seen.contains(id));
+    out
+}
+
+/// Cache the cycle's readings so a deferred provider can re-emit its previous
+/// value on the next cycle (D4).
+fn remember(last: &mut HashMap<String, MeterReading>, readings: &[MeterReading]) {
+    for r in readings {
+        last.insert(r.provider.clone(), r.clone());
+    }
+}
+
+/// When the next provider is due (the sleep between cycles).
+fn next_wait(interval: Duration, next_due: &HashMap<String, std::time::Instant>) -> Duration {
+    let now = std::time::Instant::now();
+    match next_due
+        .values()
+        .map(|t| t.saturating_duration_since(now))
+        .min()
+    {
+        Some(d) if !d.is_zero() => d.min(interval),
+        _ => Duration::from_millis(200),
+    }
 }
