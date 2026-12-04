@@ -60,6 +60,10 @@ pub enum LiveReading {
         reading: MeterReading,
         error: ProviderError,
     },
+    /// Not fetched this cycle: the provider is still inside its per-provider
+    /// backoff window (see `live_readings`' `due`). The caller keeps the
+    /// previous reading — this is "not yet", never "gone".
+    Deferred,
 }
 
 /// A provider for the live (watch/tray) path. `resolve` is invoked **every
@@ -256,10 +260,12 @@ pub fn live_readings(
     cfg: &Config,
     ctx: &FetchContext,
     gate: &mut AuthGate,
+    due: impl Fn(&str) -> bool,
 ) -> Vec<(String, LiveReading)> {
     let mut out = Vec::new();
     for p in &cfg.providers {
-        push_live(&mut out, p, ctx, gate, false);
+        let id = provider_id(p);
+        push_live(&mut out, p, ctx, gate, false, due(&id));
     }
     out
 }
@@ -269,11 +275,16 @@ pub fn live_readings(
 /// poll that makes a long-running service self-heal: a token refresh (Claude
 /// Code / Codex rewrite their file) is picked up next cycle, and a logout drops
 /// the provider.
-pub fn live_auto_readings(ctx: &FetchContext, gate: &mut AuthGate) -> Vec<(String, LiveReading)> {
+pub fn live_auto_readings(
+    ctx: &FetchContext,
+    gate: &mut AuthGate,
+    due: impl Fn(&str) -> bool,
+) -> Vec<(String, LiveReading)> {
     let set = auto_detect();
     let mut out = Vec::new();
     for p in &set {
-        push_live(&mut out, p, ctx, gate, true);
+        let id = provider_id(p);
+        push_live(&mut out, p, ctx, gate, true, due(&id));
     }
     out
 }
@@ -343,8 +354,15 @@ fn push_live(
     ctx: &FetchContext,
     gate: &mut AuthGate,
     auto: bool,
+    due: bool,
 ) {
     let id = provider_id(p);
+    // D4: inside its own backoff window, so nothing is fetched and the last
+    // good reading stays in the store.
+    if !due {
+        out.push((id, LiveReading::Deferred));
+        return;
+    }
     // Resolve the credential material once: it both tells us whether the
     // provider is present this cycle and gives us the gate fingerprint.
     let Some(material) = credential_material(p) else {
@@ -865,6 +883,7 @@ mod tests {
             &cfg,
             &FetchContext::new("test".to_string()).unwrap(),
             &mut gate,
+            |_| true,
         );
         assert!(results.is_empty(), "no configured providers → no readings");
     }

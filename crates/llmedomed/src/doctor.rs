@@ -233,6 +233,16 @@ pub fn render_activity(
 ) -> String {
     let mut out = String::new();
     out.push_str(&style(color, "bold", "ACTIVITY SIGNAL (socket-level)\n"));
+    // D10.5: the netlink sampler is Linux-only, so on macOS/BSD the `active`
+    // set is always empty. Say so, rather than letting "no provider endpoints
+    // resolved (offline…)" read as a network problem.
+    #[cfg(not(target_os = "linux"))]
+    out.push_str(&style(
+        color,
+        "yellow",
+        "  not supported on this platform: the socket-level activity signal\n\
+         requires Linux netlink, so `active` is always empty here.\n",
+    ));
     if peers.is_empty() {
         out.push_str(&style(
             color,

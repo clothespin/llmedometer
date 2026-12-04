@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
-use llmedometer_core::config::DEFAULT_SERVE_PORT;
 use llmedometer_core::config::{Config, ProviderCfg};
 use llmedometer_core::provider::{FetchContext, ProviderError};
 use llmedometer_core::store::MeterStore;
@@ -165,9 +164,10 @@ struct Cli {
     #[arg(long, default_value = "127.0.0.1")]
     bind: String,
 
-    /// Port the dashboard listens on (default `47842`).
-    #[arg(long, default_value_t = DEFAULT_SERVE_PORT)]
-    port: u16,
+    /// Port the dashboard listens on (default `47842`, or the config's
+    /// `general.serve_port`).
+    #[arg(long)]
+    port: Option<u16>,
 
     /// Install the systemd *user* service(s) so the meter survives a logout
     /// and starts back up without a hand-written unit. The watch daemon
@@ -359,7 +359,10 @@ fn main() -> Result<()> {
         let dash = serve::Dashboard {
             state_file: state_path,
         };
-        let bind = format!("{}:{}", cli.bind, cli.port.max(1));
+        // D5: the config's `serve_port` is the value; an explicit `--port`
+        // overrides it for this run (the same rule as `-i`).
+        let port = cli.port.unwrap_or(cfg.general.serve_port).max(1);
+        let bind = format!("{}:{}", cli.bind, port);
         return serve::serve(&dash, &bind);
     }
 
@@ -406,11 +409,14 @@ fn main() -> Result<()> {
                 &mut gate,
             );
         }
+        // O5: a display mode the binary cannot provide is a usage error.
+        // Warning and falling through printed one snapshot and exited 0, so a
+        // systemd unit looked healthy while no gauge ever appeared.
         #[cfg(not(feature = "tray"))]
         {
-            eprintln!(
-                "llmedomed: --tray was requested but this build has no tray support. \
-                 Rebuild with `cargo build --features tray`."
+            bail!(
+                "this build has no tray support - rebuild with \
+                 `cargo build --features tray` (or drop `--tray`)"
             );
         }
     }
@@ -420,6 +426,10 @@ fn main() -> Result<()> {
     };
 
     let mut backoff: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    // Per-provider "don't fetch before" deadlines (D4), armed by `live_cycle`
+    // from each provider's own backoff counter.
+    let mut next_due: std::collections::HashMap<String, std::time::Instant> =
+        std::collections::HashMap::new();
     // Remembers credentials that failed auth (expired token / bad key) so the
     // live cycle stops re-fetching them until the credential on disk actually
     // changes — an expired login token means "not in use", so we prune rather
@@ -430,7 +440,9 @@ fn main() -> Result<()> {
     // auto-detected providers whose credential fails auth are pruned inline
     // (single fetch, no redundant probe). The watch loop below switches to the
     // live path so credentials re-resolve every cycle.
-    store.clear();
+    // The store starts empty, so there is nothing to clear first: a provider
+    // that disappears mid-session is dropped by `live_cycle`'s prune (`store
+    // .remove`), not by wiping the map.
     fetch_into(&providers, &ctx, &store, &mut backoff, auto_detected);
     let mut active = sampler.active_order();
     write_state(&store, &active, sampler.window_ms, &state_path);
@@ -449,16 +461,12 @@ fn main() -> Result<()> {
         );
     }
     loop {
-        // Per-provider backoff after a rate-limit (the usage endpoint 429s
-        // aggressively and stays 429 for a long time — see the README note).
-        let mut wait = interval;
-        for n in backoff.values() {
-            let n = *n;
-            let extra = Duration::from_secs(30u64.saturating_mul(1u64 << (n.min(5))));
-            if extra > wait {
-                wait = extra;
-            }
-        }
+        // D4: sleep only until the *earliest* provider is due. The old rule
+        // took the maximum over every provider's backoff, so one 429 (the
+        // Anthropic usage endpoint stays 429 for a long time — see the README
+        // note) stalled every other provider's poll and the store served stale
+        // values for healthy ones until the slowest recovered.
+        let wait = next_wait(interval, &next_due);
         // Between fetches, keep sampling activity so the state file's
         // `active` set tracks usage at ~2 s resolution while provider polls
         // stay slow. Only rewrite the file when the set actually changes.
@@ -477,7 +485,15 @@ fn main() -> Result<()> {
         }
         // Live cycle: re-resolve credentials + fetch, so token refreshes and
         // logins/logouts are picked up every interval.
-        live_cycle(&cfg, auto_detected, &ctx, &store, &mut backoff, &mut gate);
+        live_cycle(
+            &cfg,
+            auto_detected,
+            &ctx,
+            &store,
+            &mut backoff,
+            &mut next_due,
+            &mut gate,
+        );
         active = sampler.active_order();
         // Publish the snapshot for the lightweight readers (`--serve`,
         // scripts) — they read this file, no network.
@@ -509,9 +525,12 @@ fn live_cycle(
     ctx: &FetchContext,
     store: &MeterStore,
     backoff: &mut std::collections::HashMap<String, u32>,
+    next_due: &mut std::collections::HashMap<String, std::time::Instant>,
     gate: &mut registry::AuthGate,
 ) {
     use llmedometer_providers::registry::LiveReading;
+    let now = std::time::Instant::now();
+    let due = |id: &str| next_due.get(id).map(|t| *t <= now).unwrap_or(true);
 
     // Keep the last good reading for each provider that succeeds this cycle;
     // providers that are transiently rate-limited (429) keep their previous
@@ -523,9 +542,9 @@ fn live_cycle(
     // what makes the bar flicker to "—". A genuinely-logged-out provider is
     // still dropped (its id is absent from `readings` and we `remove` it).
     let readings = if auto {
-        registry::live_auto_readings(ctx, gate)
+        registry::live_auto_readings(ctx, gate, due)
     } else {
-        registry::live_readings(cfg, ctx, gate)
+        registry::live_readings(cfg, ctx, gate, due)
     };
 
     let mut good: std::collections::HashMap<String, llmedometer_core::meter::MeterReading> =
@@ -536,6 +555,15 @@ fn live_cycle(
             LiveReading::Ok(reading) => {
                 backoff.insert(id.clone(), 0);
                 good.insert(id.clone(), reading);
+                seen.insert(id);
+            }
+            LiveReading::Deferred => {
+                // Backoff is per provider (D4): keep the stored reading and
+                // the existing deadline; nothing was fetched, so nothing
+                // about this provider's state changed.
+                if let Some(prev) = store.latest(&id) {
+                    good.insert(id.clone(), prev);
+                }
                 seen.insert(id);
             }
             LiveReading::Degraded { reading, error } => {
@@ -568,6 +596,38 @@ fn live_cycle(
     }
     for (id, reading) in good {
         store.insert(&id, reading);
+    }
+
+    // Arm each fetched provider's next deadline: the plain interval when it is
+    // healthy, or the exponential step the backoff counter just took. A
+    // single 429 no longer delays the others (D4).
+    let interval = Duration::from_secs(cfg.general.refresh_secs.max(1));
+    for id in &seen {
+        let n = backoff.get(id).copied().unwrap_or(0);
+        let wait = if n == 0 {
+            interval
+        } else {
+            Duration::from_secs(30u64.saturating_mul(1u64 << n.min(5)))
+        };
+        next_due.insert(id.clone(), now + wait);
+    }
+    next_due.retain(|id, _| seen.contains(id));
+}
+
+/// When the next provider is due, for the sleep between cycles. `None` means
+/// "now" (an unknown provider, so fetch on the next tick).
+fn next_wait(
+    interval: Duration,
+    next_due: &std::collections::HashMap<String, std::time::Instant>,
+) -> Duration {
+    let now = std::time::Instant::now();
+    match next_due
+        .values()
+        .map(|t| t.saturating_duration_since(now))
+        .min()
+    {
+        Some(d) if !d.is_zero() => d.min(interval),
+        _ => Duration::from_millis(200),
     }
 }
 
@@ -721,12 +781,7 @@ fn load_config(path: Option<&std::path::Path>, interval: Option<u64>) -> Result<
     let mut cfg = Config {
         general: llmedometer_core::config::GeneralCfg {
             refresh_secs: interval.unwrap_or(DEFAULT_REFRESH_SECS),
-            console: true,
-            tray: false,
-            watch: false,
-            no_color: false,
-            serve: false,
-            serve_port: llmedometer_core::config::DEFAULT_SERVE_PORT,
+            ..Default::default()
         },
         // Built-in activity defaults (browser exclusion list, window); a config
         // file replaces the whole struct when `[activity]` is present.

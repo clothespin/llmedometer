@@ -43,6 +43,12 @@ pub const DEFAULT_WINDOW_MS: u64 = 30_000;
 /// How often the DNS table is refreshed.
 const RESOLVE_EVERY: Duration = Duration::from_secs(300);
 
+/// How long a previously resolved IP survives *not* appearing in a fresh
+/// resolution (D10.3): a DNS blip on one of five hosts must not silently drop
+/// that provider from `active` for the next five minutes. Two cycles of grace,
+/// then the address is forgotten.
+const STALE_GRACE: Duration = Duration::from_secs(600);
+
 /// Process names whose sockets never count as metered provider activity.
 ///
 /// A browser holds long-lived HTTPS connections to CDN edges and exchanges a
@@ -284,43 +290,85 @@ fn dump_family(family: u8, own: &HashSet<u32>, out: &mut Vec<SocketObs>) -> std:
         if size == 0 {
             return Ok(());
         }
-        let mut off = 0;
-        while off < size {
-            let msg = <NetlinkMessage<SockDiagMessage>>::deserialize(&rx[off..])
-                .map_err(|e| std::io::Error::other(format!("netlink decode: {e}")))?;
-            match msg.payload {
-                NetlinkPayload::InnerMessage(SockDiagMessage::InetResponse(r)) => {
-                    if !own.contains(&r.header.inode) {
-                        let idle = r.nlas.iter().find_map(|n| match n {
-                            Nla::TcpInfo(ti) => {
-                                Some(ti.last_data_sent.min(ti.last_data_recv) as u64)
-                            }
-                            _ => None,
-                        });
-                        if let Some(idle_ms) = idle {
-                            out.push(SocketObs {
-                                peer: r.header.socket_id.destination_address,
-                                peer_port: r.header.socket_id.destination_port,
-                                idle_ms,
-                                // Carried so the caller can attribute the
-                                // socket to its owning process.
-                                inode: r.header.inode,
-                            });
-                        }
-                    }
-                }
-                NetlinkPayload::Done(_) => return Ok(()),
-                NetlinkPayload::Error(e) => {
-                    return Err(std::io::Error::other(format!("sock_diag: {e}")));
-                }
-                _ => {}
-            }
-            if msg.header.length == 0 {
-                break;
-            }
-            off += msg.header.length as usize;
+        if decode_dump(&rx[..size], own, out)? {
+            return Ok(());
         }
     }
+}
+
+/// Decode one received datagram of `SOCK_DIAG` replies into `out`.
+///
+/// Returns `true` when the kernel signalled end-of-dump (`NLMSG_DONE`), so the
+/// caller stops reading. Split out of `dump_family` so the message-state
+/// machine — multi-message buffers, `inode` filtering, the `TcpInfo` idle
+/// pick, and `Done`/`Error` handling — is testable over canned bytes without
+/// a host netlink socket (which is what `dump_sockets` needs).
+fn decode_dump(buf: &[u8], own: &HashSet<u32>, out: &mut Vec<SocketObs>) -> std::io::Result<bool> {
+    let mut off = 0;
+    while off < buf.len() {
+        let msg = <NetlinkMessage<SockDiagMessage>>::deserialize(&buf[off..])
+            .map_err(|e| std::io::Error::other(format!("netlink decode: {e}")))?;
+        match msg.payload {
+            NetlinkPayload::InnerMessage(SockDiagMessage::InetResponse(r)) => {
+                if !own.contains(&r.header.inode) {
+                    let idle = r.nlas.iter().find_map(|n| match n {
+                        Nla::TcpInfo(ti) => Some(ti.last_data_sent.min(ti.last_data_recv) as u64),
+                        _ => None,
+                    });
+                    if let Some(idle_ms) = idle {
+                        out.push(SocketObs {
+                            peer: r.header.socket_id.destination_address,
+                            peer_port: r.header.socket_id.destination_port,
+                            idle_ms,
+                            // Carried so the caller can attribute the
+                            // socket to its owning process.
+                            inode: r.header.inode,
+                        });
+                    }
+                }
+            }
+            NetlinkPayload::Done(_) => return Ok(true),
+            NetlinkPayload::Error(e) => {
+                return Err(std::io::Error::other(format!("sock_diag: {e}")));
+            }
+            _ => {}
+        }
+        if msg.header.length == 0 {
+            break;
+        }
+        off += msg.header.length as usize;
+    }
+    Ok(false)
+}
+
+/// Merge a fresh resolution into the previous peer table with a grace window.
+///
+/// `resolve_peers` skips a host whose lookup failed, so a blip on one of five
+/// hosts would otherwise drop just that provider's IPs until the next cycle
+/// and `active` would go silent for it. Entries last seen within
+/// `STALE_GRACE` survive one missed resolution; anything older and currently
+/// unresolved is forgotten, and `last_seen` is pruned to what remains.
+fn merge_peers(
+    previous: &[PeerEntry],
+    fresh: Vec<PeerEntry>,
+    last_seen: &mut std::collections::HashMap<PeerEntry, Instant>,
+    now: Instant,
+) -> Vec<PeerEntry> {
+    let mut next: Vec<PeerEntry> = Vec::new();
+    for e in fresh {
+        last_seen.insert(e.clone(), now);
+        if !next.contains(&e) {
+            next.push(e);
+        }
+    }
+    for e in previous {
+        let seen = last_seen.get(e).copied().unwrap_or(now);
+        if now.duration_since(seen) < STALE_GRACE && !next.contains(e) {
+            next.push(e.clone());
+        }
+    }
+    last_seen.retain(|e, _| next.contains(e));
+    next
 }
 
 /// Owns the resolved peer table and refreshes it on a schedule.
@@ -330,6 +378,9 @@ pub struct Sampler {
     resolved_at: Option<Instant>,
     pub window_ms: u64,
     warned: bool,
+    /// When each address in `peers` was last returned by a resolution, for the
+    /// `STALE_GRACE` window (see `refresh_peers_if_due`).
+    last_seen: std::collections::HashMap<PeerEntry, Instant>,
     /// Process names whose sockets never count as metered activity.
     excluded_procs: Vec<String>,
     /// Sockets dropped by the owner filter during the last sample, kept for
@@ -360,6 +411,7 @@ impl Sampler {
             targets,
             peers: Vec::new(),
             resolved_at: None,
+            last_seen: std::collections::HashMap::new(),
             window_ms,
             warned: false,
             excluded_procs,
@@ -372,14 +424,13 @@ impl Sampler {
             None => true,
             Some(t) => t.elapsed() >= RESOLVE_EVERY,
         };
-        if due {
-            let fresh = resolve_peers(&self.targets);
-            // Keep the previous table across a transient DNS failure.
-            if !fresh.is_empty() || self.peers.is_empty() {
-                self.peers = fresh;
-            }
-            self.resolved_at = Some(Instant::now());
+        if !due {
+            return;
         }
+        let fresh = resolve_peers(&self.targets);
+        let now = Instant::now();
+        self.peers = merge_peers(&self.peers, fresh, &mut self.last_seen, now);
+        self.resolved_at = Some(now);
     }
 
     fn warn_once(&mut self, e: &str) {
@@ -480,6 +531,45 @@ impl Sampler {
 mod tests {
     use super::*;
 
+    fn peer(ip: &str, port: u16, id: &str) -> PeerEntry {
+        PeerEntry {
+            ip: ip.parse().unwrap(),
+            port,
+            id: id.to_string(),
+        }
+    }
+
+    #[test]
+    fn merge_keeps_unresolved_peers_within_the_grace_window() {
+        let mut seen = std::collections::HashMap::new();
+        let a = peer("1.1.1.1", 443, "anthropic");
+        let b = peer("2.2.2.2", 443, "openai");
+        let now = Instant::now();
+        // First sighting records both.
+        let table = merge_peers(&[], vec![a.clone(), b.clone()], &mut seen, now);
+        assert_eq!(table, vec![a.clone(), b.clone()]);
+        // A blip: `b`'s host failed to resolve, so `fresh` lists only `a`.
+        // `b` stays — its last sighting is inside the grace window.
+        let later = now + Duration::from_secs(301);
+        let table = merge_peers(&table, vec![a.clone()], &mut seen, later);
+        assert_eq!(table, vec![a.clone(), b.clone()]);
+        // Past the grace window the stale address is forgotten, and its
+        // `last_seen` entry is pruned rather than leaking.
+        let much_later = now + STALE_GRACE + Duration::from_secs(1);
+        let table = merge_peers(&table, vec![a.clone()], &mut seen, much_later);
+        assert_eq!(table, vec![a]);
+        assert!(seen.get(&b).is_none(), "stale entry must not leak");
+    }
+
+    #[test]
+    fn merge_dedupes_a_repeated_fresh_entry() {
+        let mut seen = std::collections::HashMap::new();
+        let a = peer("1.1.1.1", 443, "anthropic");
+        let now = Instant::now();
+        let table = merge_peers(&[], vec![a.clone(), a.clone()], &mut seen, now);
+        assert_eq!(table, vec![a]);
+    }
+
     #[test]
     fn local_targets_are_dropped_without_dns() {
         let t = vec![
@@ -490,15 +580,31 @@ mod tests {
         assert!(resolve_peers(&t).is_empty());
     }
 
+    /// Opt-in: this probe touches the host's real netlink socket, so it is
+    /// skipped unless `LLMEDOMED_TEST_NETLINK=1` (a restricted container or
+    /// CI sandbox without `sock_diag` would otherwise fail the suite).
+    fn netlink_probe_enabled() -> bool {
+        matches!(
+            std::env::var("LLMEDOMED_TEST_NETLINK")
+                .ok()
+                .as_deref()
+                .unwrap_or(""),
+            "1" | "true" | "yes" | "on"
+        )
+    }
+
     #[test]
+    #[ignore = "requires host sock_diag; run with LLMEDOMED_TEST_NETLINK=1"]
     fn dump_sockets_runs_unprivileged() {
         // Must not error on a normal Linux user session; the result may be
         // empty on a box with no established TCP connections.
+        assert!(netlink_probe_enabled());
         let r = dump_sockets();
         assert!(r.is_ok(), "{r:?}");
     }
 
     #[test]
+    #[ignore = "requires host sock_diag; run with LLMEDOMED_TEST_NETLINK=1"]
     fn own_sockets_are_excluded() {
         // Open a loopback connection from this process; it must not appear.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

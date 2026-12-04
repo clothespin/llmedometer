@@ -8,17 +8,14 @@ use serde::{Deserialize, Serialize};
 pub struct GeneralCfg {
     /// Poll interval in seconds.
     pub refresh_secs: u64,
-    /// Enable the console one-shot / watch module.
-    pub console: bool,
     /// Enable the tray gauge module (build with the `tray` feature).
     pub tray: bool,
-    /// Re-render in place (watch) instead of printing once.
-    pub watch: bool,
     /// Disable ANSI color (auto-disabled when stdout is not a TTY).
     pub no_color: bool,
     /// Enable the minimal web dashboard (`llmedomed --serve`).
     pub serve: bool,
-    /// Port the web dashboard listens on (default 47842).
+    /// Port the web dashboard listens on (default 47842). An explicit
+    /// `--port` still wins for this run.
     pub serve_port: u16,
 }
 
@@ -26,9 +23,7 @@ impl Default for GeneralCfg {
     fn default() -> Self {
         Self {
             refresh_secs: 30,
-            console: true,
             tray: false,
-            watch: false,
             no_color: false,
             serve: false,
             serve_port: DEFAULT_SERVE_PORT,
@@ -163,10 +158,15 @@ impl Default for IncoCfg {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ProviderCfg {
+    #[serde(rename = "anthropic")]
     Anthropic(AnthropicCfg),
+    #[serde(rename = "openai", alias = "open_ai")]
     OpenAi(OpenAiCfg),
+    #[serde(rename = "deepseek", alias = "deep_seek")]
     DeepSeek(DeepSeekCfg),
+    #[serde(rename = "openrouter", alias = "open_router")]
     OpenRouter(OpenRouterCfg),
+    #[serde(rename = "inco")]
     Inco(IncoCfg),
 }
 

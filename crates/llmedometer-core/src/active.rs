@@ -35,7 +35,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// A resolved provider endpoint: sockets whose peer is `ip:port` count as
 /// activity for provider `id`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PeerEntry {
     pub ip: IpAddr,
     pub port: u16,
