@@ -40,6 +40,44 @@ impl Status {
             _ => Self::Active,
         }
     }
+
+    /// Severity order: `Active` < `Warning` < `RateLimited` < `Unknown`.
+    fn rank(self) -> u8 {
+        match self {
+            Status::Active => 0,
+            Status::Warning => 1,
+            Status::RateLimited => 2,
+            Status::Unknown => 3,
+        }
+    }
+
+    /// The more severe of two statuses — the merge a provider needs when one
+    /// response carries several limits and the reading must report the worst.
+    ///
+    /// Each provider used to own a private `worst()` that compared `rank(a) <=
+    /// rank(b)` and so returned the *less* severe side; only the `Unknown`
+    /// seed hid it. The severity of a multi-window response is a product
+    /// invariant, so it lives here once rather than in two copies.
+    ///
+    /// `Unknown` means "no information", not "worse than rate-limited", so it
+    /// is the identity element: a scan that starts at `Unknown` and then sees
+    /// `Active` reports `Active`, and only a scan that saw nothing at all
+    /// stays `Unknown`. (The state file's top-level *attention* ranking sorts
+    /// `unknown` first for a different reason — a degraded provider deserves
+    /// the glance — which is why that ordering lives in `statefile::build`
+    /// rather than here.)
+    pub fn max(self, other: Self) -> Self {
+        match (self, other) {
+            (Status::Unknown, s) | (s, Status::Unknown) => s,
+            (a, b) => {
+                if a.rank() >= b.rank() {
+                    a
+                } else {
+                    b
+                }
+            }
+        }
+    }
 }
 
 /// What a provider actually measures. Honesty about units is the point.
@@ -183,5 +221,72 @@ impl MeterReading {
                 .iter()
                 .max_by(|a, b| a.used_fraction.total_cmp(&b.used_fraction))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Status;
+
+    #[test]
+    fn from_severity_maps_provider_strings() {
+        assert_eq!(Status::from_severity("normal"), Status::Active);
+        assert_eq!(Status::from_severity("allowed_warning"), Status::Warning);
+        assert_eq!(Status::from_severity("REJECTED"), Status::RateLimited);
+        // An unrecognized severity degrades to Active, never Unknown.
+        assert_eq!(Status::from_severity("brand_new_verb"), Status::Active);
+    }
+
+    #[test]
+    fn max_returns_the_more_severe_side() {
+        // The bug this replaces (`rank(a) <= rank(b)`) returned the *lower*
+        // rank, so `max(RateLimited, Active)` came back Active and a
+        // rate-limited window was reported as healthy.
+        assert_eq!(Status::RateLimited.max(Status::Active), Status::RateLimited);
+        assert_eq!(Status::Active.max(Status::RateLimited), Status::RateLimited);
+        assert_eq!(Status::Warning.max(Status::Active), Status::Warning);
+        assert_eq!(Status::Active.max(Status::Warning), Status::Warning);
+        assert_eq!(
+            Status::RateLimited.max(Status::Warning),
+            Status::RateLimited
+        );
+        assert_eq!(
+            Status::Warning.max(Status::RateLimited),
+            Status::RateLimited
+        );
+    }
+
+    #[test]
+    fn max_treats_unknown_as_no_information() {
+        // A scan seeds `Unknown` and merges what the response actually says:
+        // the first real severity must win, and only seeing nothing at all
+        // leaves the reading `Unknown`.
+        assert_eq!(Status::Unknown.max(Status::Active), Status::Active);
+        assert_eq!(Status::Active.max(Status::Unknown), Status::Active);
+        assert_eq!(
+            Status::Unknown.max(Status::RateLimited),
+            Status::RateLimited
+        );
+        assert_eq!(
+            Status::RateLimited.max(Status::Unknown),
+            Status::RateLimited
+        );
+        assert_eq!(Status::Unknown.max(Status::Unknown), Status::Unknown);
+    }
+
+    #[test]
+    fn max_is_commutative_and_idempotent() {
+        let all = [
+            Status::Active,
+            Status::Warning,
+            Status::RateLimited,
+            Status::Unknown,
+        ];
+        for a in all {
+            assert_eq!(a.max(a), a, "{a:?} with itself");
+            for b in all {
+                assert_eq!(a.max(b), b.max(a), "{a:?} vs {b:?}");
+            }
+        }
     }
 }

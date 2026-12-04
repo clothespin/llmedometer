@@ -106,7 +106,7 @@ impl DeepSeekProvider {
             let body = resp.text().unwrap_or_default();
             return Err(ProviderError::Http {
                 status: status.as_u16(),
-                detail: truncate(&body, 200),
+                detail: llmedometer_core::util::truncate(&body, 200),
             });
         }
 
@@ -260,14 +260,5 @@ mod tests {
         let b = r.balance.expect("expected balance");
         assert_eq!(b.symbol, "CNY");
         assert!((b.total - 500.0).abs() < 1e-9);
-    }
-}
-
-fn truncate(s: &str, n: usize) -> String {
-    if s.chars().count() <= n {
-        s.to_string()
-    } else {
-        let cut: String = s.chars().take(n).collect();
-        format!("{cut}…")
     }
 }

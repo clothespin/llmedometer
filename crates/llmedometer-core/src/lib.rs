@@ -15,6 +15,7 @@ pub mod meter;
 pub mod provider;
 pub mod statefile;
 pub mod store;
+pub mod util;
 
 pub use config::{
     AnthropicCfg, Config, DeepSeekCfg, GeneralCfg, OpenAiCfg, OpenRouterCfg, ProviderCfg,

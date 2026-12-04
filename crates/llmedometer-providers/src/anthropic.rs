@@ -121,7 +121,7 @@ impl AnthropicProvider {
             let body = resp.text().unwrap_or_default();
             return Err(ProviderError::Http {
                 status: status.as_u16(),
-                detail: truncate(&body, 200),
+                detail: llmedometer_core::util::truncate(&body, 200),
             });
         }
 
@@ -198,7 +198,7 @@ fn parse_usage(json: &serde_json::Value, display_name: &str) -> MeterReading {
                 }
                 // Track the worst severity we saw on an active limit.
                 if is_active {
-                    status = worst(status, Status::from_severity(severity));
+                    status = status.max(Status::from_severity(severity));
                 }
                 windows.push(WindowReading::from_percent(
                     label, percent, reset, is_active,
@@ -297,32 +297,174 @@ fn parse_iso(s: Option<&str>) -> Option<DateTime<Utc>> {
         .map(|dt| dt.with_timezone(&Utc))
 }
 
-/// Return the more severe of two statuses.
-fn worst(a: Status, b: Status) -> Status {
-    let rank = |s: Status| match s {
-        Status::Active => 0,
-        Status::Warning => 1,
-        Status::RateLimited => 2,
-        Status::Unknown => 3,
-    };
-    if rank(a) <= rank(b) {
-        a
-    } else {
-        b
-    }
-}
-
-fn truncate(s: &str, n: usize) -> String {
-    if s.chars().count() <= n {
-        s.to_string()
-    } else {
-        let cut: String = s.chars().take(n).collect();
-        format!("{cut}…")
-    }
-}
-
 // Keep the `Unit` import meaningful for future absolute-count providers.
 #[allow(dead_code)]
 fn _unit_ref() -> Unit {
     Unit::Fraction
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn limits(body: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({ "limits": body })
+    }
+
+    #[test]
+    fn parses_limits_into_windows_with_binding_and_resets() {
+        let r = parse_usage(
+            &limits(serde_json::json!([
+                { "kind": "session", "percent": 47.5, "severity": "normal",
+                  "resets_at": "2026-09-20T04:00:00.227484+00:00", "is_active": false },
+                { "kind": "weekly_all", "percent": 12.0, "severity": "normal",
+                  "resets_at": "2026-09-22T00:00:00Z", "is_active": true }
+            ])),
+            "Anthropic (Claude Max)",
+        );
+        assert_eq!(r.provider, "anthropic");
+        assert_eq!(r.display_name, "Anthropic (Claude Max)");
+        let labels: Vec<&str> = r.windows.iter().map(|w| w.label.as_str()).collect();
+        assert_eq!(labels, vec!["5-hour session", "7-day week"]);
+        assert!((r.windows[0].used_fraction - 0.475).abs() < 1e-9);
+        // Only the `is_active` limit is the binding constraint.
+        assert!(!r.windows[0].is_binding);
+        assert!(r.windows[1].is_binding);
+        assert!(r.windows[0].reset_at.is_some());
+        assert_eq!(r.status, Status::Active);
+    }
+
+    #[test]
+    fn status_is_the_worst_active_severity() {
+        // C1 regression: two active limits, `warning` then `rate_limited`. The
+        // old private `worst()` (`rank(a) <= rank(b)`) kept the *less* severe
+        // side, so a rate-limited account read as merely near-limit.
+        let r = parse_usage(
+            &limits(serde_json::json!([
+                { "kind": "session", "percent": 85.0, "severity": "warning", "is_active": true },
+                { "kind": "weekly_all", "percent": 101.0, "severity": "rejected", "is_active": true }
+            ])),
+            "Anthropic",
+        );
+        assert_eq!(r.status, Status::RateLimited);
+        // The reverse order must agree (the merge is commutative).
+        let r = parse_usage(
+            &limits(serde_json::json!([
+                { "kind": "weekly_all", "percent": 101.0, "severity": "rejected", "is_active": true },
+                { "kind": "session", "percent": 85.0, "severity": "warning", "is_active": true }
+            ])),
+            "Anthropic",
+        );
+        assert_eq!(r.status, Status::RateLimited);
+    }
+
+    #[test]
+    fn inactive_severity_does_not_set_the_status() {
+        // A limit the provider does not treat as binding says nothing about
+        // whether you are blocked right now.
+        let r = parse_usage(
+            &limits(serde_json::json!([
+                { "kind": "weekly_all", "percent": 99.0, "severity": "rejected", "is_active": false }
+            ])),
+            "Anthropic",
+        );
+        // No active limit, so status is inferred from the worst window (99%).
+        assert_eq!(r.status, Status::Warning);
+    }
+
+    #[test]
+    fn unknown_kind_keeps_a_visible_label() {
+        let r = parse_usage(
+            &limits(serde_json::json!([
+                { "kind": "monthly_thing", "percent": 5.0, "severity": "normal", "is_active": true }
+            ])),
+            "Anthropic",
+        );
+        assert_eq!(r.windows[0].label, "window:monthly_thing");
+    }
+
+    #[test]
+    fn falls_back_to_top_level_windows() {
+        // No `limits` array: read `five_hour` / `seven_day` (`utilization` is
+        // already 0–100) and surface a `locked_reason` as a note.
+        let r = parse_usage(
+            &serde_json::json!({
+                "five_hour": { "utilization": 42, "resets_at": "2026-09-20T04:00:00Z" },
+                "seven_day": { "utilization": 91, "locked_reason": "weekly_limit" }
+            }),
+            "Anthropic",
+        );
+        let labels: Vec<&str> = r.windows.iter().map(|w| w.label.as_str()).collect();
+        assert_eq!(labels, vec!["5-hour session", "7-day week"]);
+        assert!((r.windows[1].used_fraction - 0.91).abs() < 1e-9);
+        assert_eq!(
+            r.notes,
+            vec!["7-day week: locked — weekly_limit".to_string()]
+        );
+        // 91% over the fallback windows infers Warning.
+        assert_eq!(r.status, Status::Warning);
+    }
+
+    #[test]
+    fn null_window_is_skipped_not_zero() {
+        let r = parse_usage(
+            &serde_json::json!({ "five_hour": null, "seven_day": { "utilization": 10 } }),
+            "Anthropic",
+        );
+        assert_eq!(r.windows.len(), 1);
+        assert_eq!(r.windows[0].label, "7-day week");
+    }
+
+    #[test]
+    fn empty_response_is_unknown() {
+        let r = parse_usage(&serde_json::json!({}), "Anthropic");
+        assert!(r.windows.is_empty());
+        assert_eq!(r.status, Status::Unknown, "no data must not claim Active");
+    }
+
+    #[test]
+    fn empty_limits_array_falls_back() {
+        // `limits: []` is "no limits reported", not "zero limits": the
+        // top-level fallback still applies.
+        let r = parse_usage(
+            &serde_json::json!({
+                "limits": [],
+                "five_hour": { "utilization": 33 }
+            }),
+            "Anthropic",
+        );
+        assert_eq!(r.windows.len(), 1);
+        assert_eq!(r.status, Status::Active);
+    }
+
+    #[test]
+    fn spend_notes_are_surfaced() {
+        let r = parse_usage(
+            &serde_json::json!({
+                "limits": [{ "kind": "session", "percent": 1.0, "is_active": true }],
+                "spend": { "enabled": true }
+            }),
+            "Anthropic",
+        );
+        assert_eq!(r.notes, vec!["extra-usage credits: enabled".to_string()]);
+        let r = parse_usage(
+            &serde_json::json!({
+                "limits": [{ "kind": "session", "percent": 1.0, "is_active": true }],
+                "spend": { "enabled": false, "disabled_reason": "out_of_credits" }
+            }),
+            "Anthropic",
+        );
+        assert_eq!(
+            r.notes,
+            vec!["extra-usage credits: disabled (out_of_credits)".to_string()]
+        );
+    }
+
+    #[test]
+    fn parse_iso_accepts_fractional_seconds_and_offset() {
+        let dt = parse_iso(Some("2026-09-20T04:00:00.227484+00:00")).expect("parsed");
+        assert_eq!(dt.to_rfc3339(), "2026-09-20T04:00:00.227484+00:00");
+        assert_eq!(parse_iso(Some("not a date")), None);
+        assert_eq!(parse_iso(None), None);
+    }
 }

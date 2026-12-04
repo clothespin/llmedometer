@@ -141,7 +141,7 @@ impl OpenRouterProvider {
             let body = resp.text().unwrap_or_default();
             return Err(ProviderError::Http {
                 status: status.as_u16(),
-                detail: truncate(&body, 200),
+                detail: llmedometer_core::util::truncate(&body, 200),
             });
         }
         let body: String = resp.text().map_err(ProviderError::from)?;
@@ -245,15 +245,6 @@ fn parse_key(
     Err(ProviderError::Parse(
         "/auth/key returned no `limit` or `limit_remaining`".into(),
     ))
-}
-
-fn truncate(s: &str, n: usize) -> String {
-    if s.chars().count() <= n {
-        s.to_string()
-    } else {
-        let cut: String = s.chars().take(n).collect();
-        format!("{cut}…")
-    }
 }
 
 /// Parse the `/credits` `data` object into `(balance, topped_up)`.

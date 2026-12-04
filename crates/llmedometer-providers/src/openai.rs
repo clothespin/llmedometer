@@ -155,7 +155,7 @@ impl OpenAiProvider {
             let body = resp.text().unwrap_or_default();
             return Err(ProviderError::Http {
                 status: status.as_u16(),
-                detail: truncate(&body, 200),
+                detail: llmedometer_core::util::truncate(&body, 200),
             });
         }
 
@@ -264,7 +264,7 @@ fn parse_usage(json: &serde_json::Value, display_name: &str) -> MeterReading {
             notes.push("paid overage credits: enabled".into());
         }
         if c.get("overage_limit_reached").and_then(|v| v.as_bool()) == Some(true) {
-            status = worst(status, Status::RateLimited);
+            status = status.max(Status::RateLimited);
         }
     }
 
@@ -285,11 +285,11 @@ fn parse_usage(json: &serde_json::Value, display_name: &str) -> MeterReading {
         .map(|w| w.used_fraction)
         .fold(0.0f64, f64::max);
     if !allowed || limit_reached || max_used >= 1.0 {
-        status = worst(status, Status::RateLimited);
+        status = status.max(Status::RateLimited);
     } else if max_used >= 0.8 {
-        status = worst(status, Status::Warning);
+        status = status.max(Status::Warning);
     } else if !windows.is_empty() {
-        status = worst(status, Status::Active);
+        status = status.max(Status::Active);
     }
 
     MeterReading {
@@ -343,36 +343,27 @@ fn window_reset(w: &serde_json::Value) -> Option<DateTime<Utc>> {
     None
 }
 
-/// Parse a dollar string like `"$4.20"` into a plain number.
+/// Parse a dollar string like `"$4.20"` or `"-$4.20"` into a plain number.
+///
+/// The sign survives: a negative credit balance (a refund owed, an overage
+/// below zero) must not be reported as money in hand. The `-` is read from
+/// its position *before* the first digit, so the `$`/`,`/`.` scaffolding
+/// around the number is ignored either way.
 fn parse_money(s: &str) -> Option<f64> {
-    let cleaned: String = s
-        .chars()
-        .filter(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
-    cleaned.parse::<f64>().ok()
-}
-
-fn worst(a: Status, b: Status) -> Status {
-    let rank = |s: Status| match s {
-        Status::Active => 0,
-        Status::Warning => 1,
-        Status::RateLimited => 2,
-        Status::Unknown => 3,
-    };
-    if rank(a) <= rank(b) {
-        a
-    } else {
-        b
+    let mut negative = false;
+    let mut digits = String::new();
+    for c in s.chars() {
+        if c.is_ascii_digit() || c == '.' {
+            digits.push(c);
+        } else if c == '-' && digits.is_empty() {
+            negative = true;
+        }
     }
-}
-
-fn truncate(s: &str, n: usize) -> String {
-    if s.chars().count() <= n {
-        s.to_string()
-    } else {
-        let cut: String = s.chars().take(n).collect();
-        format!("{cut}…")
+    if digits.is_empty() || digits == "." {
+        return None;
     }
+    let value = digits.parse::<f64>().ok()?;
+    Some(if negative { -value } else { value })
 }
 
 #[cfg(test)]
@@ -454,6 +445,31 @@ mod tests {
         });
         let r = parse_usage(&v, "ChatGPT");
         assert!((r.windows[0].used_fraction - 0.40).abs() < 1e-9); // 100 - 60
+    }
+
+    #[test]
+    fn overage_limit_survives_the_window_pass() {
+        // C1 regression: `overage_limit_reached` sets RateLimited, then the
+        // window-derived pass merges Active on top of it. The old private
+        // `worst()` (`rank(a) <= rank(b)`) returned the *less* severe side and
+        // silently discarded the overage signal.
+        let mut v = sample();
+        v["rate_limit"]["credits"] = serde_json::json!({
+            "has_credits": true, "balance": "$12.00", "overage_limit_reached": true
+        });
+        let r = parse_usage(&v, "ChatGPT");
+        assert_eq!(r.status, Status::RateLimited);
+    }
+
+    #[test]
+    fn parse_money_keeps_the_sign() {
+        assert_eq!(parse_money("$4.20"), Some(4.20));
+        assert_eq!(parse_money("-$4.20"), Some(-4.20));
+        assert_eq!(parse_money("-$0.00"), Some(0.0));
+        assert_eq!(parse_money("1,024.5"), Some(1024.5));
+        assert_eq!(parse_money(""), None);
+        assert_eq!(parse_money("-"), None);
+        assert_eq!(parse_money("null"), None);
     }
 
     #[test]

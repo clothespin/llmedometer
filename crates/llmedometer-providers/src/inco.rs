@@ -86,7 +86,7 @@ impl IncoProvider {
             let body = resp.text().unwrap_or_default();
             return Err(ProviderError::Http {
                 status: status.as_u16(),
-                detail: truncate(&body, 200),
+                detail: llmedometer_core::util::truncate(&body, 200),
             });
         }
         // 200: the key is valid and the account is good.
@@ -122,15 +122,6 @@ impl Provider for IncoProvider {
     }
     fn fetch(&self, ctx: &FetchContext) -> Result<MeterReading, ProviderError> {
         self.fetch_inner(ctx)
-    }
-}
-
-fn truncate(s: &str, n: usize) -> String {
-    if s.chars().count() <= n {
-        s.to_string()
-    } else {
-        let cut: String = s.chars().take(n).collect();
-        format!("{cut}…")
     }
 }
 
