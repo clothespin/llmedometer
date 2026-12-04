@@ -295,7 +295,7 @@ fn main() -> Result<()> {
     // widens the set of acceptable *hosts* only; paths and methods stay
     // allowlisted (see llmedometer_core::guard).
     let ctx = FetchContext::for_config(
-        "llmedomed/0.1 (+https://github.com/llmedomed)".to_string(),
+        "llmedomed/0.1 (+https://github.com/clothespin/llmedometer)".to_string(),
         &cfg,
     )
     .unwrap();

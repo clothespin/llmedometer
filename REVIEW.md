@@ -212,10 +212,11 @@ Provider ids are `openai`/`deepseek`/`openrouter`; config kinds are `open_ai`/`d
 
 ### O7. Dependency hygiene
 
-- `Cargo.lock` is gitignored but the workspace ships a binary. Commit it.
+- ~~`Cargo.lock` is gitignored but the workspace ships a binary. Commit it.~~
+  Done — `Cargo.lock` is tracked and CI builds `--locked`.
 - `tokio`, `zbus`, `ksni`, `futures-*` are in the lock via `tray-icon` and `reqwest`; fine — the README now says "no async runtime of our own", which is accurate.
 - The netlink crates are declared under `[target.'cfg(target_os = "linux")'.dependencies]` with a stub module elsewhere. Correct, but the stub has never been compiled; add a `cargo check --target aarch64-apple-darwin` once there is CI.
-- `repository = "https://example.invalid/llmedometer"` and the UA `+https://github.com/llmedomed` are placeholders.
+- ~~`repository = "https://example.invalid/llmedometer"` and the UA `+https://github.com/llmedomed` are placeholders.~~ Done — both point at `github.com/clothespin/llmedometer`.
 
 ---
 
