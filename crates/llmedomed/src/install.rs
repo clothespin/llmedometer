@@ -585,6 +585,11 @@ fn render_alert_timer() -> String {
 /// The system-tray gauge unit. Runs `llmedomed --tray` under
 /// `graphical-session.target` so it only attaches when a Wayland compositor
 /// (and hence a StatusNotifierWatcher on the session bus) is present.
+///
+/// Only built when the `tray` feature is on: `--install --tray` bails out of
+/// the default build before reaching it, so an un-gated copy is dead code (and
+/// a `never used` warning) in the build CI runs.
+#[cfg(feature = "tray")]
 fn render_tray_unit(bin: &Path, home: &str) -> String {
     let dbus_line = match dbus_session_address() {
         Some(addr) => format!("Environment=DBUS_SESSION_BUS_ADDRESS={addr}\n"),
@@ -820,6 +825,9 @@ mod tests {
         assert!(timer.contains("Requires=llmedo-alert.service"));
     }
 
+    // Gated with the function it covers: the default build has no
+    // `render_tray_unit` to call.
+    #[cfg(feature = "tray")]
     #[test]
     fn tray_unit_runs_tray_mode_under_graphical_session() {
         let bin = Path::new("/usr/bin/llmedomed");

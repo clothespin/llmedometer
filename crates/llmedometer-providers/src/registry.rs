@@ -259,7 +259,7 @@ pub fn live_readings(
 ) -> Vec<(String, LiveReading)> {
     let mut out = Vec::new();
     for p in &cfg.providers {
-        push_live(&mut out, p, ctx, gate);
+        push_live(&mut out, p, ctx, gate, false);
     }
     out
 }
@@ -273,7 +273,7 @@ pub fn live_auto_readings(ctx: &FetchContext, gate: &mut AuthGate) -> Vec<(Strin
     let set = auto_detect();
     let mut out = Vec::new();
     for p in &set {
-        push_live(&mut out, p, ctx, gate);
+        push_live(&mut out, p, ctx, gate, true);
     }
     out
 }
@@ -331,11 +331,18 @@ fn credential_material(p: &ProviderCfg) -> Option<String> {
 /// block no longer matches, and the provider is fetched again. Transient
 /// failures (429 / 5xx / IO) still degrade the provider — it stays visible as
 /// offline — and the caller applies backoff.
+///
+/// `auto` is the config-source distinction the one-shot path (`fetch_into`)
+/// already honors: a credential the meter *found* failing auth means "not in
+/// use" (prune, no reading), while a provider the user *wrote into*
+/// `[[providers]]` stays visible as degraded with the auth reason — they asked
+/// for that meter, so a silent disappearance is the wrong answer.
 fn push_live(
     out: &mut Vec<(String, LiveReading)>,
     p: &ProviderCfg,
     ctx: &FetchContext,
     gate: &mut AuthGate,
+    auto: bool,
 ) {
     let id = provider_id(p);
     // Resolve the credential material once: it both tells us whether the
@@ -360,10 +367,14 @@ fn push_live(
         }
         Err(e) => {
             if matches!(&e, ProviderError::Auth(_)) {
-                // Expired / invalid credential → block until it changes. This is
-                // "not in use", not "unhealthy": no degraded reading, no retry.
+                // Expired / invalid credential → block until it changes, so the
+                // loop stops re-hammering the endpoint with a dead token.
                 gate.record_auth_failure(&id, &fp);
-                return;
+                if auto {
+                    // Auto-detected: "not in use", so no degraded reading.
+                    return;
+                }
+                // Explicitly configured: keep the meter visible as degraded.
             }
             // Transient (429 / 5xx / IO) → degrade the provider (keep it visible
             // as offline) and let the caller apply backoff.
@@ -444,22 +455,37 @@ fn fingerprint_of<T: Hash>(cred: Option<T>) -> String {
 pub struct AuthGate {
     /// provider id -> fingerprint of the credential that failed auth.
     blocked: std::collections::HashMap<String, String>,
+    /// provider ids whose current block has already been announced, so a
+    /// credential that stays expired logs one line instead of one per cycle.
+    announced: std::collections::HashSet<String>,
 }
 
 impl AuthGate {
     pub fn new() -> Self {
         Self {
             blocked: std::collections::HashMap::new(),
+            announced: std::collections::HashSet::new(),
         }
     }
 
     /// True when this provider's credential is currently blocked (auth-failed
     /// and unchanged since). An empty fingerprint is never blocked.
-    pub fn blocked(&self, id: &str, fp: &str) -> bool {
+    ///
+    /// The first check for a given block logs the skip (so a silent
+    /// disappearance is explainable from the journal); later cycles are quiet.
+    pub fn blocked(&mut self, id: &str, fp: &str) -> bool {
         if fp.is_empty() {
             return false;
         }
-        self.blocked.get(id).map(|b| b == fp).unwrap_or(false)
+        if self.blocked.get(id).map(|b| b == fp).unwrap_or(false) {
+            if self.announced.insert(id.to_string()) {
+                eprintln!(
+                    "llmedomed: {id} — credential rejected; not metering it until it changes"
+                );
+            }
+            return true;
+        }
+        false
     }
 
     /// Record that this provider's current credential failed auth.
@@ -473,6 +499,7 @@ impl AuthGate {
     /// credential changes and is re-tried).
     pub fn clear(&mut self, id: &str) {
         self.blocked.remove(id);
+        self.announced.remove(id);
     }
 }
 

@@ -70,6 +70,9 @@ mod waybar_rate;
 /// Cheap (one netlink dump), so it can be far faster than the fetch interval.
 const ACTIVITY_TICK: Duration = Duration::from_secs(2);
 
+/// The default watch refresh, used when neither `-i` nor a config file says.
+const DEFAULT_REFRESH_SECS: u64 = 30;
+
 #[derive(Parser, Debug)]
 #[command(
     name = "llmedomed",
@@ -115,9 +118,12 @@ struct Cli {
     #[arg(long, conflicts_with = "watch")]
     doctor: bool,
 
-    /// Refresh interval in seconds (watch mode).
-    #[arg(short = 'i', long, default_value_t = 30)]
-    interval: u64,
+    /// Refresh interval in seconds (watch mode). Default 30.
+    ///
+    /// Given with `-c config`, this *overrides* the file's `refresh_secs` for
+    /// this run only; without the flag, the file's value stands.
+    #[arg(short = 'i', long)]
+    interval: Option<u64>,
 
     /// "Active" window in seconds: a provider is reported active when a TCP
     /// socket to one of its endpoints moved data within this long ago
@@ -287,7 +293,11 @@ fn main() -> Result<()> {
     }
 
     let (mut cfg, auto_detected) = load_config(cli.config.as_deref(), cli.interval)?;
-    if !cli.no_color && std::env::var("NO_COLOR").is_ok() {
+    // C3: `--no-color` is an explicit request, so it sets the flag rather than
+    // being gated behind its own negation (which meant the flag did nothing,
+    // and the installed unit — which passes `--no-color` — painted the journal
+    // with ANSI escapes). `NO_COLOR` is the conventional env equivalent.
+    if cli.no_color || std::env::var("NO_COLOR").is_ok() {
         cfg.general.no_color = true;
     }
 
@@ -707,10 +717,10 @@ fn write_state(store: &MeterStore, active: &[String], window_ms: u64, path: &std
 /// `[[providers]]` section. In that case the caller should drop any provider
 /// whose credential fails auth on first fetch (an expired token, a key with
 /// no account, etc.) rather than showing a broken meter.
-fn load_config(path: Option<&std::path::Path>, interval: u64) -> Result<(Config, bool)> {
+fn load_config(path: Option<&std::path::Path>, interval: Option<u64>) -> Result<(Config, bool)> {
     let mut cfg = Config {
         general: llmedometer_core::config::GeneralCfg {
-            refresh_secs: interval,
+            refresh_secs: interval.unwrap_or(DEFAULT_REFRESH_SECS),
             console: true,
             tray: false,
             watch: false,
@@ -728,6 +738,12 @@ fn load_config(path: Option<&std::path::Path>, interval: u64) -> Result<(Config,
         let raw = std::fs::read_to_string(p).with_context(|| format!("reading config {p:?}"))?;
         let parsed: Config = toml::from_str(&raw).with_context(|| format!("parsing {p:?}"))?;
         cfg = parsed;
+        // C4: an explicitly-passed `-i` beats the file's `refresh_secs` for
+        // this run; omitting the flag leaves the file in charge. (Replaced the
+        // old wholesale overwrite, which silently ignored `-i 7`.)
+        if let Some(i) = interval {
+            cfg.general.refresh_secs = i;
+        }
     }
 
     // If no providers were explicitly requested, enable every provider whose

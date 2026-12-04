@@ -230,13 +230,24 @@ fn next_reset_of(
 }
 
 impl StateProvider {
-    /// The numeric value of the provider's headline, for ranking. 0.0 when
-    /// there is no headline.
+    /// The numeric value of the provider's headline, for ranking.
+    ///
+    /// A used-fraction window (`0.0..=1.0`) and a dollar balance are not the
+    /// same unit, so a raw `$12` used to out-rank a 99% window. Only comparable
+    /// things are compared: a balance divides by its configured budget (the
+    /// same fraction a gauge would draw), and a balance with no denominator —
+    /// which has no fraction at all, by the honesty rule — ranks below every
+    /// window rather than above one. A provider with no number ranks last.
     fn headline_value(&self) -> f64 {
         match &self.headline {
             Some(Headline::Percent { value, .. }) => *value,
-            Some(Headline::Balance { value, .. }) => *value,
-            None => 0.0,
+            Some(Headline::Balance {
+                value,
+                budget: Some(b),
+                ..
+            }) if *b > 0.0 => *value / *b,
+            Some(Headline::Balance { .. }) => -1.0,
+            None => f64::MIN,
         }
     }
 }
@@ -491,6 +502,81 @@ mod tests {
             }
             _ => panic!("expected a balance headline"),
         }
+    }
+
+    fn windowed(id: &str, fraction: f64) -> MeterReading {
+        let mut r = reading(id, Status::Active);
+        r.windows[0].used_fraction = fraction;
+        r
+    }
+
+    fn wallet(id: &str, total: f64, budget: Option<f64>) -> MeterReading {
+        let mut r = reading(id, Status::Active);
+        r.windows.clear();
+        r.balance = Some(BalanceReading {
+            total,
+            granted: None,
+            topped_up: None,
+            symbol: "USD".into(),
+            budget,
+        });
+        r
+    }
+
+    #[test]
+    fn a_dollar_balance_does_not_outrank_a_filled_window() {
+        // C10: `headline_value()` used to return the raw amount for a balance,
+        // so $12 beat a 99% window in the tie-break within one status rank.
+        let s = build(
+            &[
+                windowed("anthropic", 0.99),
+                wallet("openrouter", 12.0, None),
+            ],
+            &[],
+            15.0,
+        );
+        assert_eq!(s.headline.as_deref(), Some("anthropic"));
+    }
+
+    #[test]
+    fn a_budgeted_balance_ranks_by_its_fraction() {
+        // $12 of a $50 budget is 0.24 — under a 0.29 window, over a 0.10 one.
+        let s = build(
+            &[
+                windowed("anthropic", 0.29),
+                wallet("openrouter", 12.0, Some(50.0)),
+            ],
+            &[],
+            15.0,
+        );
+        assert_eq!(s.headline.as_deref(), Some("anthropic"));
+        let s = build(
+            &[
+                windowed("anthropic", 0.10),
+                wallet("openrouter", 12.0, Some(50.0)),
+            ],
+            &[],
+            15.0,
+        );
+        assert_eq!(s.headline.as_deref(), Some("openrouter"));
+    }
+
+    #[test]
+    fn a_provider_with_no_number_ranks_last() {
+        let mut empty = reading("deepseek", Status::Active);
+        empty.windows.clear();
+        let s = build(&[empty, windowed("anthropic", 0.0)], &[], 15.0);
+        assert_eq!(s.headline.as_deref(), Some("anthropic"));
+    }
+
+    #[test]
+    fn status_still_outranks_the_headline_value() {
+        // The value is only a tie-break *within* one status rank: a Warning
+        // provider wins over a numerically larger Active one.
+        let mut warning = wallet("openrouter", 12.0, Some(50.0));
+        warning.status = Status::Warning;
+        let s = build(&[windowed("anthropic", 0.99), warning], &[], 15.0);
+        assert_eq!(s.headline.as_deref(), Some("openrouter"));
     }
 
     #[test]

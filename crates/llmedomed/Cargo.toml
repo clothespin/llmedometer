@@ -10,7 +10,7 @@ repository.workspace = true
 llmedometer-core = { workspace = true }
 llmedometer-providers = { workspace = true }
 llmedometer-console = { workspace = true }
-llmedometer-tray = { workspace = true }
+llmedometer-tray = { workspace = true, optional = true }
 clap = { workspace = true }
 anyhow = { workspace = true }
 serde = { workspace = true }
@@ -30,4 +30,4 @@ reqwest = { workspace = true }
 
 [features]
 default = []
-tray = ["llmedometer-tray/tray"]
+tray = ["dep:llmedometer-tray", "llmedometer-tray/tray"]

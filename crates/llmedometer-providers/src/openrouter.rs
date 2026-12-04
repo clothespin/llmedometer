@@ -60,14 +60,21 @@ impl OpenRouterProvider {
     /// Fetch the key's credit limit/remaining; fall back to `/credits` if the
     /// key endpoint fails. Returns the parsed `MeterReading`.
     fn fetch_inner(&self, ctx: &FetchContext) -> Result<MeterReading, ProviderError> {
-        if let Ok(reading) = self.fetch_key(ctx) {
-            return Ok(reading);
+        match self.fetch_key(ctx) {
+            Ok(Some(reading)) => return Ok(reading),
+            // C2: an explicit "this key carries no credit limit" — both
+            // `limit` and `limit_remaining` absent or `null` — is the
+            // documented trigger for the `/credits` fallback, not a parse
+            // failure being silently swallowed. Any other error (auth, 429,
+            // HTTP, malformed body) propagates.
+            Ok(None) => {}
+            Err(e) => return Err(e),
         }
         // Fallback: account credits (no key limit).
         self.fetch_credits(ctx)
     }
 
-    fn fetch_key(&self, ctx: &FetchContext) -> Result<MeterReading, ProviderError> {
+    fn fetch_key(&self, ctx: &FetchContext) -> Result<Option<MeterReading>, ProviderError> {
         let url = format!("{}/api/v1/auth/key", self.base_url);
         let json = self.get_json(ctx, &url)?;
         parse_key(&json, self)
@@ -172,11 +179,19 @@ impl Provider for OpenRouterProvider {
 ///
 /// A set credit limit becomes a binding window (used = limit − remaining).
 /// Otherwise a remaining-credits balance is reported (denominator optional).
+///
+/// `Ok(None)` is the explicit "this key sets no limit" verdict — `limit` and
+/// `limit_remaining` both absent *or* both `null` — which is what tells
+/// `fetch_inner` to ask `/credits`. A missing `data` object is malformed, not
+/// unlimited, and stays an error.
 fn parse_key(
     json: &serde_json::Value,
     prov: &OpenRouterProvider,
-) -> Result<MeterReading, ProviderError> {
+) -> Result<Option<MeterReading>, ProviderError> {
     let data = json.get("data");
+    if data.is_none() {
+        return Err(ProviderError::Parse("/auth/key returned no data".into()));
+    }
     let limit = data.and_then(|d| d.get("limit")).and_then(|v| v.as_f64());
     let remaining = data
         .and_then(|d| d.get("limit_remaining"))
@@ -208,7 +223,7 @@ fn parse_key(
         }
         notes.push(format!("credit limit ${lim:.2}, ${rem:.2} remaining"));
         let win = WindowReading::from_limit("credit limit", used, lim, None, true);
-        return Ok(MeterReading {
+        return Ok(Some(MeterReading {
             provider: "openrouter".into(),
             display_name: prov.display_name.clone(),
             fetched_at: chrono::Utc::now(),
@@ -217,14 +232,14 @@ fn parse_key(
             status,
             notes,
             capabilities: prov.caps(),
-        });
+        }));
     }
 
     // No credit limit set → report the remaining-credits balance instead.
     // We don't know the account total from this endpoint, so the balance is
     // the remaining amount (a wallet with no denominator).
     if let Some(rem) = remaining {
-        return Ok(MeterReading {
+        return Ok(Some(MeterReading {
             provider: "openrouter".into(),
             display_name: prov.display_name.clone(),
             fetched_at: chrono::Utc::now(),
@@ -239,12 +254,12 @@ fn parse_key(
             status: Status::Active,
             notes: vec!["no credit limit set on this key".into()],
             capabilities: prov.caps(),
-        });
+        }));
     }
 
-    Err(ProviderError::Parse(
-        "/auth/key returned no `limit` or `limit_remaining`".into(),
-    ))
+    // Neither `limit` nor `limit_remaining` was reported (absent or `null`):
+    // the key is unlimited, so `/credits` is the meter to read.
+    Ok(None)
 }
 
 /// Parse the `/credits` `data` object into `(balance, topped_up)`.
@@ -293,7 +308,7 @@ mod tests {
             "usage": 74.5,
             "is_free_tier": false
         }));
-        let r = parse_key(&v, &prov(None)).unwrap();
+        let r = parse_key(&v, &prov(None)).unwrap().unwrap();
         assert_eq!(r.windows.len(), 1);
         let w = &r.windows[0];
         assert!(w.is_binding);
@@ -307,7 +322,7 @@ mod tests {
     fn no_limit_with_remaining_no_budget() {
         let v =
             payload(serde_json::json!({ "limit": null, "limit_remaining": 12.0, "usage": 40.0 }));
-        let r = parse_key(&v, &prov(None)).unwrap();
+        let r = parse_key(&v, &prov(None)).unwrap().unwrap();
         assert!(r.windows.is_empty());
         let b = r.balance.expect("expected balance");
         assert!((b.total - 12.0).abs() < 1e-9);
@@ -320,7 +335,7 @@ mod tests {
     fn no_limit_with_remaining_carries_budget() {
         let v =
             payload(serde_json::json!({ "limit": null, "limit_remaining": 12.0, "usage": 40.0 }));
-        let r = parse_key(&v, &prov(Some(60.0))).unwrap();
+        let r = parse_key(&v, &prov(Some(60.0))).unwrap().unwrap();
         let b = r.balance.expect("expected balance");
         assert!((b.budget.unwrap() - 60.0).abs() < 1e-9);
     }
@@ -330,7 +345,7 @@ mod tests {
         let v = payload(serde_json::json!({
             "limit": 50.0, "limit_remaining": 5.0, "usage": 45.0, "is_free_tier": true
         }));
-        let r = parse_key(&v, &prov(None)).unwrap();
+        let r = parse_key(&v, &prov(None)).unwrap().unwrap();
         assert!(r.notes.iter().any(|n| n.contains("free tier")));
     }
 
@@ -338,7 +353,7 @@ mod tests {
     fn near_limit_is_warning() {
         let v =
             payload(serde_json::json!({ "limit": 100.0, "limit_remaining": 10.0, "usage": 90.0 }));
-        let r = parse_key(&v, &prov(None)).unwrap();
+        let r = parse_key(&v, &prov(None)).unwrap().unwrap();
         assert_eq!(r.status, Status::Warning);
     }
 
@@ -346,14 +361,27 @@ mod tests {
     fn exhausted_limit_is_ratelimited() {
         let v =
             payload(serde_json::json!({ "limit": 100.0, "limit_remaining": 0.0, "usage": 100.0 }));
-        let r = parse_key(&v, &prov(None)).unwrap();
+        let r = parse_key(&v, &prov(None)).unwrap().unwrap();
         assert_eq!(r.status, Status::RateLimited);
     }
 
     #[test]
-    fn nothing_useful_is_parse_error() {
+    fn no_limit_at_all_is_the_explicit_unlimited_verdict() {
+        // C2: neither `limit` nor `limit_remaining` is the documented trigger
+        // for the `/credits` fallback, so it is `Ok(None)` — a verdict, not a
+        // parse error for `fetch_inner` to swallow.
         let v = payload(serde_json::json!({ "label": "x" }));
-        assert!(parse_key(&v, &prov(None)).is_err());
+        assert!(parse_key(&v, &prov(None)).unwrap().is_none());
+        let v = payload(serde_json::json!({ "limit": null, "limit_remaining": null }));
+        assert!(parse_key(&v, &prov(None)).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_payload_without_data_is_still_an_error() {
+        // Malformed is not unlimited: an absent `data` object stays `Err` so it
+        // surfaces as a parse failure instead of silently changing endpoints.
+        let err = parse_key(&serde_json::json!({ "label": "x" }), &prov(None)).unwrap_err();
+        assert!(matches!(err, ProviderError::Parse(_)), "{err:?}");
     }
 
     #[test]

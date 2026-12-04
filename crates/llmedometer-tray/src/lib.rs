@@ -3,14 +3,14 @@
 //! System-tray gauge display: one tray icon showing how much of the available
 //! capacity is consumed.
 //!
-//! The tray icon is a **composite**: a status-colored donut ring (fill =
-//! headline window fraction) drawn around a static Anthropic brand mark
-//! (bundled as a PNG, tinted white). The ring is dynamic (recomputed each
-//! refresh); the mark is a fixed asset.
+//! The tray icon is a **composite**: a status-colored vertical fill bar (fill =
+//! headline window fraction) behind a static Anthropic brand mark (bundled as
+//! a PNG, tinted white). The bar is dynamic (recomputed each refresh); the
+//! mark is a fixed asset.
 //!
 //! Two layers of code:
 //!
-//! * **Pure pixel math** (always compiled, no GUI): `status_rgb`, `render_gauge`,
+//! * **Pure pixel math** (always compiled, no GUI): `status_rgb`, `render_bar`,
 //!   `composite_mark`, `render_icon`. Unit-testable headless.
 //! * **`TrayRuntime`** (feature-gated on `tray`): owns the `tray_icon::TrayIcon`
 //!   and pushes `set_icon`/`set_tooltip` each refresh. Backed by the `ksni`
@@ -52,81 +52,28 @@ pub fn gauge_fraction(r: &MeterReading) -> Option<f64> {
     r.headline_window().map(|w| w.used_fraction)
 }
 
-/// Draw a donut/gauge arc into a `size`×`size` icon: a filled ring up to
-/// `fraction` of a full circle, starting at 12 o'clock, colored by `status`.
-///
-/// Pure function → trivially testable.
-pub fn render_gauge(size: usize, fraction: f64, status: Status) -> [u8; ICON_SIZE * ICON_SIZE * 4] {
-    let mut px = [0u8; ICON_SIZE * ICON_SIZE * 4];
-    let (r, g, b) = status_rgb(status);
-    let cx = size as f32 / 2.0;
-    let cy = size as f32 / 2.0;
-    // Ring band: leave a 1px transparent margin on each side.
-    let outer = (size as f32 / 2.0) - 1.0;
-    let inner = outer * 0.62;
-
-    let frac = fraction.clamp(0.0, 1.0) as f32;
-    let target = frac * std::f32::consts::TAU;
-
-    let mut any_filled = false;
-    for y in 0..size {
-        for x in 0..size {
-            let dx = (x as f32) - cx;
-            let dy = (y as f32) - cy;
-            let dist = (dx * dx + dy * dy).sqrt();
-            if dist > inner && dist <= outer {
-                // Angle measured clockwise from 12 o'clock.
-                let mut ang = (-dy).atan2(dx).to_radians();
-                if ang < 0.0 {
-                    ang += std::f32::consts::TAU;
-                }
-                if ang <= target {
-                    any_filled = true;
-                    let i = (y * size + x) * 4;
-                    px[i] = r;
-                    px[i + 1] = g;
-                    px[i + 2] = b;
-                    px[i + 3] = 255;
-                }
-            }
-        }
-    }
-    // If essentially nothing is used, still show a faint ring so the icon isn't blank.
-    if !any_filled {
-        let (r, g, b) = (60, 70, 90);
-        for y in 0..size {
-            for x in 0..size {
-                let dx = (x as f32) - cx;
-                let dy = (y as f32) - cy;
-                let dist = (dx * dx + dy * dy).sqrt();
-                if dist > inner && dist <= outer {
-                    let i = (y * size + x) * 4;
-                    px[i] = r;
-                    px[i + 1] = g;
-                    px[i + 2] = b;
-                    px[i + 3] = 255;
-                }
-            }
-        }
-    }
-    px
-}
-
 /// Load the bundled Anthropic brand-mark PNG into a square RGBA buffer.
 /// Returns `None` if the asset is missing or fails to decode. The mark is
 /// rasterized at its native size; compositing scales it down.
 #[cfg(feature = "tray")]
 pub fn load_mark(_size: usize) -> Option<(Vec<u8>, usize)> {
-    use std::path::PathBuf;
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/anthropic_mark.png");
-    let img = image::open(&path).ok()?;
+    // `include_bytes!` bakes the bytes into the binary, so the icon resolves
+    // the same way no matter where the binary is copied. Reading
+    // `env!("CARGO_MANIFEST_DIR")` embedded *this build machine's* path
+    // (`/home/ian/projects/.../assets/anthropic_mark.png`), so an installed or
+    // packaged binary rendered no mark at all on a machine without that tree.
+    let img = image::load_from_memory(ANTHROPIC_MARK_PNG).ok()?;
     let rgba = img.to_rgba8();
     Some((rgba.to_vec(), rgba.width() as usize))
 }
 
-/// Composite the brand mark (a square RGBA buffer) onto the gauge ring,
-/// centered. Uses standard alpha-over so the mark's transparency lets the
-/// ring show through where the mark isn't opaque.
+/// The bundled brand-mark PNG, embedded at compile time (see `load_mark`).
+#[cfg(feature = "tray")]
+const ANTHROPIC_MARK_PNG: &[u8] = include_bytes!("../assets/anthropic_mark.png");
+
+/// Composite the brand mark (a square RGBA buffer) onto the bar, centered.
+/// Uses standard alpha-over so the mark's transparency lets the bar show
+/// through where the mark isn't opaque.
 ///
 /// `mark_rgba` must be a square buffer (w×h). It is scaled down (nearest-neighbour)
 /// to fit a target square of `mark_size`×`mark_size` centered on the gauge.
@@ -373,18 +320,7 @@ mod tests {
     }
 
     #[test]
-    fn render_gauge_produces_nonempty_ring() {
-        let px = render_gauge(ICON_SIZE, 0.25, Status::Active);
-        // A 25% arc should set some colored pixels.
-        let colored = px
-            .chunks(4)
-            .filter(|c| c[3] == 255 && (c[0] as u16 + c[1] as u16 + c[2] as u16) > 0)
-            .count();
-        assert!(colored > 100, "expected a visible arc, got {colored} px");
-    }
-
-    #[test]
-    fn composite_mark_preserves_ring_and_adds_center() {
+    fn composite_mark_preserves_bar_and_adds_center() {
         // A fully-opaque white mark square of 30x30.
         let mark_w = 8;
         let mut mark = vec![0u8; mark_w * mark_w * 4];
@@ -394,16 +330,16 @@ mod tests {
             c[2] = 255;
             c[3] = 255;
         }
-        let gauge = render_gauge(ICON_SIZE, 0.5, Status::Active);
-        let out = composite_mark(&gauge, &mark, mark_w, 30);
+        let bar = render_bar(0.5, Status::Active);
+        let out = composite_mark(&bar, &mark, mark_w, 30);
         // Center pixel should now be white (mark over ring).
         let mid = ICON_SIZE / 2;
         let idx = (mid * ICON_SIZE + mid) * 4;
         assert!(out[idx] > 200 && out[idx + 1] > 200 && out[idx + 2] > 200);
-        // Ring pixels (near the edge) should still be present.
-        let edge = 3;
-        let eidx = (edge * ICON_SIZE + (ICON_SIZE / 2)) * 4;
-        assert!(out[eidx + 3] > 0, "ring should survive compositing");
+        // Bar pixels below the centered mark (bar: cols 40..56, rows 13..51)
+        // should still be present.
+        let eidx = (ICON_SIZE - 15) * ICON_SIZE + 48;
+        assert!(out[eidx * 4 + 3] > 0, "bar should survive compositing");
     }
 
     #[cfg(feature = "tray")]
