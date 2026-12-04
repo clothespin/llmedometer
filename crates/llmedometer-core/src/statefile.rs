@@ -45,7 +45,20 @@ pub struct StateProvider {
     pub notes: Vec<String>,
     /// When this reading was fetched (RFC3339).
     pub fetched_at: String,
+    /// How old this reading was when the snapshot was built, in whole seconds.
+    /// A reader needs no clock of its own to notice a provider that has not
+    /// refreshed.
+    pub age_secs: i64,
+    /// `age_secs` exceeded [`STALE_AFTER_SECS`]: the number on screen is not
+    /// current (typically a 429 keeping the last good reading alive), so a
+    /// renderer should dim it rather than present it as live.
+    pub stale: bool,
 }
+
+/// The age at which a stored reading is considered stale (D7). Comfortably
+/// above the default 30 s refresh, so a normal cycle never trips it, but
+/// short enough that a provider stuck on 429 is visibly flagged.
+pub const STALE_AFTER_SECS: i64 = 120;
 
 /// The one number to lead with for a provider: a used-fraction window
 /// (Anthropic's binding window, or the largest), or a balance (DeepSeek).
@@ -164,6 +177,8 @@ pub fn build(readings: &[MeterReading], active: &[String], active_window_secs: f
                 .map(|d| d.to_rfc3339()),
             notes: r.notes.clone(),
             fetched_at: r.fetched_at.to_rfc3339(),
+            age_secs: (now - r.fetched_at).num_seconds().max(0),
+            stale: (now - r.fetched_at).num_seconds() >= STALE_AFTER_SECS,
         })
         .collect();
     providers.sort_by(|a, b| a.id.cmp(&b.id));
@@ -377,6 +392,24 @@ mod tests {
         let mut r = reading("deepseek", Status::Active);
         r.windows = vec![WindowReading::from_percent("week", 10.0, None, true)];
         assert!(r.next_reset_at(chrono::Utc::now()).is_none());
+    }
+
+    #[test]
+    fn a_fresh_reading_has_zero_age_and_is_not_stale() {
+        let f = build(&[reading("anthropic", Status::Active)], &[], 120.0);
+        let p = &f.providers[0];
+        assert!(p.age_secs <= 1, "just-fetched age was {}", p.age_secs);
+        assert!(!p.stale);
+    }
+
+    #[test]
+    fn an_old_reading_is_marked_stale_with_its_age() {
+        // A 429 keeps the last good reading in the store; the snapshot says so.
+        let mut r = reading("anthropic", Status::RateLimited);
+        r.fetched_at = chrono::Utc::now() - chrono::Duration::seconds(STALE_AFTER_SECS + 60);
+        let p = &build(&[r], &[], 120.0).providers[0];
+        assert!(p.age_secs >= STALE_AFTER_SECS, "age {}", p.age_secs);
+        assert!(p.stale);
     }
 
     #[test]

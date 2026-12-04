@@ -242,6 +242,16 @@ fn now_secs() -> i64 {
 /// time; single-window and balance providers keep the headline readout.
 pub fn provider_line(p: &ProviderView) -> String {
     let name = p.name.clone().unwrap_or_else(|| p.id.clone());
+    // D7: a 429 keeps the last good reading in the store, so the tooltip says
+    // how old the number is instead of presenting it as current.
+    let name = if p.stale {
+        match p.age_secs {
+            Some(a) => format!("{name} (stale {}m)", a / 60),
+            None => format!("{name} (stale)"),
+        }
+    } else {
+        name
+    };
     let wins: Vec<&crate::state_load::WindowView> = p
         .windows
         .iter()
@@ -471,6 +481,8 @@ mod tests {
             next_reset_at: next_reset_at.map(|s| s.to_string()),
             notes: vec![],
             fetched_at: None,
+            age_secs: None,
+            stale: false,
         }
     }
 

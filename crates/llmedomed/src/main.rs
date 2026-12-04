@@ -380,20 +380,6 @@ fn main() -> Result<()> {
     // is talking to right now. Harness-agnostic; see `activity.rs`.
     let mut sampler = make_sampler(&cli, &cfg);
 
-    if cli.json {
-        let mut readings = Vec::new();
-        for np in &providers {
-            match np.provider.fetch(&ctx) {
-                Ok(r) => readings.push(r),
-                Err(e) => {
-                    eprintln!("llmedomed: {} — {e}", np.provider.name());
-                }
-            }
-        }
-        println!("{}", serde_json::to_string_pretty(&readings)?);
-        return Ok(());
-    }
-
     // Tray display: requires the `tray` build feature. Implies continuous watch
     // so the gauge keeps updating. Falls back to console if the feature is off.
     let want_tray = cli.tray || cfg.general.tray;
@@ -446,6 +432,16 @@ fn main() -> Result<()> {
     fetch_into(&providers, &ctx, &store, &mut backoff, auto_detected);
     let mut active = sampler.active_order();
     write_state(&store, &active, sampler.window_ms, &state_path);
+    // O3: `--json` serializes the *same* `StateFile` the state file holds —
+    // the old path ran its own fetch loop, so it used the startup provider
+    // list, dropped failed providers, skipped the auth gate, and printed raw
+    // `MeterReading`s that no reader of `latest.json` could consume.
+    if cli.json {
+        let window_secs = sampler.window_ms as f64 / 1000.0;
+        let snapshot = llmedometer_core::statefile::build(&store.snapshot(), &active, window_secs);
+        println!("{}", serde_json::to_string_pretty(&snapshot)?);
+        return Ok(());
+    }
     print_view(&store, opts, cli.mini, false);
 
     if cli.once || !cli.watch {

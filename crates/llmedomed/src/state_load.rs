@@ -87,6 +87,13 @@ pub struct ProviderView {
     #[serde(default)]
     #[allow(dead_code)]
     pub fetched_at: Option<String>,
+    /// Seconds since the reading was fetched, as recorded by the writer (D7).
+    #[serde(default)]
+    pub age_secs: Option<i64>,
+    /// The writer marked this reading older than `STALE_AFTER_SECS` (a 429
+    /// keeping the last good value alive), so renderers dim it.
+    #[serde(default)]
+    pub stale: bool,
 }
 
 /// The next upcoming limit reset across all providers, as published by the

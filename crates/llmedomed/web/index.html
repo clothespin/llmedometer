@@ -140,6 +140,11 @@
   .fill.rate_limited { background: var(--rate); }
   .fill.unknown { background: var(--unknown); }
 
+  /* D7: a reading older than STALE_AFTER_SECS (a 429 holding the last good
+     value) is dimmed and its number muted, so it never reads as live. */
+  .card.is-stale { opacity: 0.55; }
+  .card.is-stale .value { font-style: italic; }
+
   /* Active (metering right now) bar: a subtle traveling shimmer on top of the
      solid fill. The shimmer only runs when the card has the .is-active class,
      so idle providers stay completely still. */
@@ -279,6 +284,9 @@ function makeCard(p, activeSet) {
 
   const isActive = activeSet.has(p.id);
   if (isActive) card.classList.add("is-active");
+  // D7: the writer flags a reading older than STALE_AFTER_SECS (usually a 429
+  // holding the last good value), so the card dims rather than looking live.
+  if (p.stale) card.classList.add("is-stale");
 
   // Top row: name + status dot.
   const top = document.createElement("div");
