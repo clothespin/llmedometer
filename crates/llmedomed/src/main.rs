@@ -557,6 +557,9 @@ fn live_cycle(
                 good.insert(id.clone(), reading);
                 seen.insert(id);
             }
+            // Internal to one live cycle: `commit_stage` always rewrites it
+            // to `Degraded` (or drops it), so it can never reach here.
+            LiveReading::AuthFailed { .. } => unreachable!(),
             LiveReading::Deferred => {
                 // Backoff is per provider (D4): keep the stored reading and
                 // the existing deadline; nothing was fetched, so nothing

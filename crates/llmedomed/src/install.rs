@@ -68,6 +68,19 @@ pub fn run(opts: &InstallOpts) -> Result<()> {
     // whether the user built with cargo, copied the binary, or ran it from a
     // symlink (always the canonical real path).
     let bin = resolve_running_bin()?;
+    // O2: a unit pointing into `target/` breaks the next `cargo clean` (or a
+    // rebuild on another toolchain), and systemd keeps restarting a binary
+    // that no longer exists. Warn instead of refusing — running from the build
+    // tree is the normal development flow.
+    if points_at_build_tree(&bin) {
+        eprintln!(
+            "llmedomed: warning: the unit points at a build-tree binary ({});\n\
+             `cargo clean` or a rebuild will break the running service.\n\
+             Install to a stable path first, e.g. `cargo install --path .` or\n\
+             `cargo build --release && sudo cp target/release/llmedomed /usr/local/bin/`.",
+            bin.display()
+        );
+    }
     let home = resolve_home()?;
     let unit_dir = PathBuf::from(&home)
         .join(".config")
@@ -478,20 +491,43 @@ fn with_environment(content: &str, lines: &[String]) -> String {
 }
 
 /// The watch-daemon unit: runs `--watch --no-color` and owns `latest.json`.
+/// The `ExecStart` binary path, quoted when it contains whitespace so systemd
+/// does not word-split a path like `/home/my name/bin/llmedomed`.
+fn exec_path(bin: &Path) -> String {
+    let s = bin.display().to_string();
+    if s.contains([' ', '\t']) {
+        format!("{s}")
+    } else {
+        s
+    }
+}
+
+/// Whether a binary path lives inside a Cargo `target/` directory (O2).
+fn points_at_build_tree(bin: &Path) -> bool {
+    bin.components()
+        .any(|c| c.as_os_str() == std::ffi::OsStr::new("target"))
+}
+
 fn render_watch_unit(bin: &Path, home: &str) -> String {
-    let dbus_line = match dbus_session_address() {
-        Some(addr) => format!("Environment=DBUS_SESSION_BUS_ADDRESS={addr}\n"),
-        None => String::new(),
-    };
+    let exec = exec_path(bin);
+    // O2: no `DBUS_SESSION_BUS_ADDRESS` pin. The watch loop makes no D-Bus
+    // calls (the tray and mako alert do, and their units keep the pin), and
+    // baking this shell's bus address into a long-lived unit goes stale the
+    // moment the session restarts.
+    let dbus_line = "";
     format!(
+        // O2: `network-online.target` is a system-manager unit; the user
+        // manager never starts it, so `After=`/`Wants=` on it buy nothing and
+        // just make the unit wait on something that never becomes active. The
+        // user session *is* the "network is up" signal here, and the meter
+        // retries fetches every cycle anyway.
         "[Unit]\n\
 Description=llmedomed - LLM usage metering daemon (watch loop, writes ~/.cache/llmedomed/latest.json)\n\
-After=network-online.target\n\
-Wants=network-online.target\n\
+After=default.target\n\
 \n\
 [Service]\n\
 Type=simple\n\
-ExecStart={bin} --watch --no-color\n\
+ExecStart={exec} --watch --no-color\n\
 WorkingDirectory={home}\n\
 Environment=HOME={home}\n\
 Environment=PATH=/usr/local/bin:/usr/bin:/bin\n\
@@ -503,7 +539,6 @@ RestartSec=5\n\
 \n\
 [Install]\n\
 WantedBy=default.target\n",
-        bin = bin.display(),
         home = home,
         dbus = dbus_line,
     )
@@ -517,6 +552,7 @@ WantedBy=default.target\n",
 /// the bar is not required to run (signalling waybar is a no-op when it
 /// isn't up).
 fn render_rate_unit(bin: &Path, home: &str) -> String {
+    let exec = exec_path(bin);
     format!(
         "[Unit]\n\
 Description=llmedo activity light - publishes the waybar blink frame from the llmedomed daemon state file\n\
@@ -526,7 +562,7 @@ After=default.target\n\
 \n\
 [Service]\n\
 Type=simple\n\
-ExecStart={bin} --rate\n\
+ExecStart={exec} --rate\n\
 Environment=HOME={home}\n\
 Environment=PATH=/usr/local/bin:/usr/bin:/bin\n\
 StandardOutput=journal\n\
@@ -536,7 +572,6 @@ RestartSec=5\n\
 \n\
 [Install]\n\
 WantedBy=default.target\n",
-        bin = bin.display(),
         home = home,
     )
 }
@@ -547,6 +582,7 @@ WantedBy=default.target\n",
 /// `Requires`) so the oneshot still runs when mako is absent - the
 /// notifications are best-effort and `notify-send` fails silently.
 fn render_alert_unit(bin: &Path, home: &str) -> String {
+    let exec = exec_path(bin);
     let dbus_line = match dbus_session_address() {
         Some(addr) => format!("Environment=DBUS_SESSION_BUS_ADDRESS={addr}\n"),
         None => String::new(),
@@ -558,7 +594,7 @@ Wants=mako.service\n\
 \n\
 [Service]\n\
 Type=oneshot\n\
-ExecStart={bin} --alert\n\
+ExecStart={exec} --alert\n\
 Environment=HOME={home}\n\
 Environment=PATH=/usr/local/bin:/usr/bin:/bin\n\
 TimeoutStartSec=30\n\
@@ -569,7 +605,6 @@ StandardError=journal\n\
 \n\
 [Install]\n\
 WantedBy=timers.target\n",
-        bin = bin.display(),
         home = home,
         dbus = dbus_line,
     )
@@ -591,6 +626,7 @@ fn render_alert_timer() -> String {
 /// a `never used` warning) in the build CI runs.
 #[cfg(feature = "tray")]
 fn render_tray_unit(bin: &Path, home: &str) -> String {
+    let exec = exec_path(bin);
     let dbus_line = match dbus_session_address() {
         Some(addr) => format!("Environment=DBUS_SESSION_BUS_ADDRESS={addr}\n"),
         None => String::new(),
@@ -603,7 +639,7 @@ Wants=graphical-session.target\n\
 \n\
 [Service]\n\
 Type=simple\n\
-ExecStart={bin} --tray --no-color\n\
+ExecStart={exec} --tray --no-color\n\
 WorkingDirectory={home}\n\
 Environment=HOME={home}\n\
 Environment=PATH=/usr/local/bin:/usr/bin:/bin\n\
@@ -615,7 +651,6 @@ RestartSec=5\n\
 \n\
 [Install]\n\
 WantedBy=graphical-session.target\n",
-        bin = bin.display(),
         home = home,
         dbus = dbus_line,
     )
@@ -769,6 +804,17 @@ fn report_plans(
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn build_tree_paths_are_detected_but_stable_paths_are_not() {
+        assert!(points_at_build_tree(Path::new(
+            "/home/user/proj/target/release/llmedomed"
+        )));
+        assert!(points_at_build_tree(Path::new("target/debug/llmedomed")));
+        assert!(!points_at_build_tree(Path::new("/usr/local/bin/llmedomed")));
+        // A directory merely named like a target subdir must not match.
+        assert!(!points_at_build_tree(Path::new("/opt/targets/llmedomed")));
+    }
 
     #[test]
     fn unit_name_validator_rejects_bad_names() {

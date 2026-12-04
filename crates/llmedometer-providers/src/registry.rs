@@ -64,6 +64,13 @@ pub enum LiveReading {
     /// backoff window (see `live_readings`' `due`). The caller keeps the
     /// previous reading — this is "not yet", never "gone".
     Deferred,
+    /// Internal (never returned by `live_readings`): the fetch failed with
+    /// `Auth`, so `commit_stage` records it on the gate and then rewrites it
+    /// to `Degraded` (explicit config) or drops it (auto-detected).
+    AuthFailed {
+        reading: MeterReading,
+        error: ProviderError,
+    },
 }
 
 /// A provider for the live (watch/tray) path. `resolve` is invoked **every
@@ -262,12 +269,7 @@ pub fn live_readings(
     gate: &mut AuthGate,
     due: impl Fn(&str) -> bool,
 ) -> Vec<(String, LiveReading)> {
-    let mut out = Vec::new();
-    for p in &cfg.providers {
-        let id = provider_id(p);
-        push_live(&mut out, p, ctx, gate, false, due(&id));
-    }
-    out
+    live_cycle_all(&cfg.providers, ctx, gate, false, due)
 }
 
 /// One cycle of the live path in **auto-detect** mode: derive the provider set
@@ -280,11 +282,60 @@ pub fn live_auto_readings(
     gate: &mut AuthGate,
     due: impl Fn(&str) -> bool,
 ) -> Vec<(String, LiveReading)> {
-    let set = auto_detect();
-    let mut out = Vec::new();
-    for p in &set {
+    live_cycle_all(&auto_detect(), ctx, gate, true, due)
+}
+
+/// One live cycle over a provider set: fetches run on scoped worker threads,
+/// then the `AuthGate` is updated serially in the given order (D3).
+///
+/// Why the split: a fetch is a blocking `reqwest::blocking` round-trip with a
+/// 15 s request timeout, so five providers used to serialize into ~75 s per
+/// cycle — the watch loop's sleep ended long before, and `latest.json` went
+/// stale for the healthy providers behind one slow endpoint. `FetchContext` is
+/// `Send + Sync` (one shared client), so the fetches overlap freely.
+///
+/// The API guard's `panic!` still stops the process: `thread::scope` re-raises
+/// a worker's panic at the `join` on this thread, so a violation aborts the
+/// cycle and the binary (exit 101) exactly as before, rather than being
+/// swallowed into a degraded reading.
+fn live_cycle_all(
+    providers: &[ProviderCfg],
+    ctx: &FetchContext,
+    gate: &mut AuthGate,
+    auto: bool,
+    due: impl Fn(&str) -> bool,
+) -> Vec<(String, LiveReading)> {
+    // Gate check first, on this thread: a provider whose credential is
+    // blocked-and-unchanged must not spend a request at all.
+    let mut out: Vec<(String, LiveReading)> = Vec::new();
+    let mut to_fetch: Vec<&ProviderCfg> = Vec::new();
+    for p in providers {
         let id = provider_id(p);
-        push_live(&mut out, p, ctx, gate, true, due(&id));
+        if !due(&id) {
+            out.push((id, LiveReading::Deferred));
+            continue;
+        }
+        let blocked = credential_material(p)
+            .map(|m| gate.blocked(&id, &fingerprint_of(Some(&m))))
+            .unwrap_or(false);
+        if blocked {
+            // Auth-failed and unchanged → pruned; no network call this cycle.
+            continue;
+        }
+        to_fetch.push(p);
+    }
+    let stages: Vec<(&ProviderCfg, Stage)> = std::thread::scope(|s| {
+        let handles: Vec<_> = to_fetch
+            .iter()
+            .map(|p| s.spawn(move || (*p, fetch_stage(p, ctx))))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("provider fetch thread panicked"))
+            .collect()
+    });
+    for (p, stage) in stages {
+        commit_stage(&mut out, provider_id(p), stage, gate, auto);
     }
     out
 }
@@ -348,57 +399,80 @@ fn credential_material(p: &ProviderCfg) -> Option<String> {
 /// use" (prune, no reading), while a provider the user *wrote into*
 /// `[[providers]]` stays visible as degraded with the auth reason — they asked
 /// for that meter, so a silent disappearance is the wrong answer.
-fn push_live(
-    out: &mut Vec<(String, LiveReading)>,
-    p: &ProviderCfg,
-    ctx: &FetchContext,
-    gate: &mut AuthGate,
-    auto: bool,
-    due: bool,
-) {
-    let id = provider_id(p);
-    // D4: inside its own backoff window, so nothing is fetched and the last
-    // good reading stays in the store.
-    if !due {
-        out.push((id, LiveReading::Deferred));
-        return;
-    }
+/// One provider's cycle, split into a **parallel** fetch (`fetch_stage`) and a
+/// **serial** gate update (`commit_stage`), so D3 can overlap the blocking HTTP
+/// without the `AuthGate` needing a lock.
+enum Stage {
+    /// Nothing to do: deferred, credential absent, or gated.
+    Skip,
+    /// Fetched; carries the credential fingerprint for the gate bookkeeping.
+    Fetched { fp: String, lr: LiveReading },
+}
+
+/// The fetch half of one provider's cycle, safe to run on a scoped worker
+/// thread: it touches only `p` / `ctx` (both `Sync`) and never the gate, so
+/// every provider's HTTP round-trip can overlap (D3).
+fn fetch_stage(p: &ProviderCfg, ctx: &FetchContext) -> Stage {
     // Resolve the credential material once: it both tells us whether the
     // provider is present this cycle and gives us the gate fingerprint.
     let Some(material) = credential_material(p) else {
-        return; // credential absent → not in use right now
+        return Stage::Skip; // credential absent → not in use right now
     };
     let fp = fingerprint_of(Some(&material));
-    if gate.blocked(&id, &fp) {
-        // Auth-failed and unchanged → pruned. No network call this cycle.
-        return;
-    }
     // (Re)build the provider to fetch. `resolve` re-reads config / env / files,
     // so a credential refreshed since the last cycle is picked up here.
     let Some(built) = resolve_cfg(p) else {
-        return;
+        return Stage::Skip;
     };
-    match built.fetch(ctx) {
-        Ok(r) => {
-            gate.clear(&id);
-            out.push((id, LiveReading::Ok(r)));
-        }
-        Err(e) => {
-            if matches!(&e, ProviderError::Auth(_)) {
-                // Expired / invalid credential → block until it changes, so the
-                // loop stops re-hammering the endpoint with a dead token.
+    Stage::Fetched {
+        fp,
+        lr: match built.fetch(ctx) {
+            Ok(r) => LiveReading::Ok(r),
+            Err(e) => {
+                let id = provider_id(p);
+                let reading = degraded(id, display_name(p), &e);
+                if matches!(&e, ProviderError::Auth(_)) {
+                    // Expired / invalid credential; `commit_stage` records it.
+                    LiveReading::AuthFailed { reading, error: e }
+                } else {
+                    // Transient (429 / 5xx / IO) → degrade the provider (keep
+                    // it visible as offline) and let the caller apply backoff.
+                    LiveReading::Degraded { reading, error: e }
+                }
+            }
+        },
+    }
+}
+
+/// The gate half, run on the caller's thread in configured order: record the
+/// auth failure or clear the block, and decide whether the provider appears.
+fn commit_stage(
+    out: &mut Vec<(String, LiveReading)>,
+    id: String,
+    stage: Stage,
+    gate: &mut AuthGate,
+    auto: bool,
+) {
+    match stage {
+        Stage::Skip => {}
+        Stage::Fetched { fp, lr } => match lr {
+            LiveReading::Ok(_) => {
+                gate.clear(&id);
+                out.push((id, lr));
+            }
+            LiveReading::AuthFailed { reading, error } => {
+                // Block until the credential changes, so the loop stops
+                // re-hammering the endpoint with a dead token.
                 gate.record_auth_failure(&id, &fp);
                 if auto {
                     // Auto-detected: "not in use", so no degraded reading.
                     return;
                 }
                 // Explicitly configured: keep the meter visible as degraded.
+                out.push((id, LiveReading::Degraded { reading, error }));
             }
-            // Transient (429 / 5xx / IO) → degrade the provider (keep it visible
-            // as offline) and let the caller apply backoff.
-            let reading = degraded(id.clone(), display_name(p), &e);
-            out.push((id, LiveReading::Degraded { reading, error: e }))
-        }
+            other => out.push((id, other)),
+        },
     }
 }
 
