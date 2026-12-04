@@ -85,8 +85,12 @@ jobs:
           path: dist
           merge-multiple: true
       - name: Create release
+        # `--repo` is required: this job checks out no code, so `gh` has no
+        # `.git` to infer the repository from (`failed to run git: fatal: not a
+        # git repository`).
         run: |
           gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
             --title "llmedometer $GITHUB_REF_NAME" \
             --generate-notes \
             dist/llmedomed-*.tar.gz dist/llmedomed-*.tar.gz.sha256
