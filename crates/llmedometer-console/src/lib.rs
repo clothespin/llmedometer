@@ -23,13 +23,49 @@ impl Default for RenderOpts {
 }
 
 /// Render a full snapshot to a string (one block per provider).
+///
+/// When any subscription plan reports an upcoming limit reset, the snapshot
+/// opens with a single `next reset` line — the soonest one across providers —
+/// so "how long until I get more usage?" is the first thing on screen.
 pub fn render(readings: &[MeterReading], opts: RenderOpts) -> String {
+    let now = Utc::now();
     let mut out = String::new();
+    if let Some((r, reset_at)) = next_reset(readings, now) {
+        let what = match r.next_reset_at(now).map(|w| w.label.as_str()) {
+            Some(label) => format!("{} \u{b7} {}", r.display_name, label),
+            None => r.display_name.clone(),
+        };
+        push(
+            &mut out,
+            &style(
+                opts,
+                "dim",
+                &format!("next reset  {what} in {}\n", human_reset(reset_at, now)),
+            ),
+        );
+    }
     for r in readings {
         render_one(&mut out, r, opts);
         out.push('\n');
     }
     out.trim_end().to_string()
+}
+
+/// The reading whose window limit resets soonest from `now`, with that reset
+/// time. Skips providers with no reported reset (a prepaid balance) and resets
+/// already in the past, so the countdown never points at stale data.
+fn next_reset(
+    readings: &[MeterReading],
+    now: DateTime<Utc>,
+) -> Option<(&MeterReading, DateTime<Utc>)> {
+    readings
+        .iter()
+        .filter_map(|r| {
+            r.next_reset_at(now)
+                .and_then(|w| w.reset_at.map(|t| (t, r)))
+        })
+        .min_by_key(|(t, _)| *t)
+        .map(|(t, r)| (r, t))
 }
 
 /// Render a single-line, at-a-glance snapshot (the `--mini` mode). Each
@@ -363,6 +399,38 @@ mod tests {
 
     fn no_color() -> RenderOpts {
         RenderOpts { color: false }
+    }
+
+    #[test]
+    fn render_leads_with_next_reset_across_providers() {
+        let now = chrono::Utc::now();
+        let mut a = windowed("anthropic", "Anthropic (Claude Max)", 0.29, Status::Active);
+        a.windows[0].reset_at = Some(now + chrono::Duration::hours(26));
+        a.windows.push(WindowReading {
+            label: "5-hour session".to_string(),
+            used_fraction: 0.9,
+            reset_at: Some(now + chrono::Duration::minutes(42) + chrono::Duration::seconds(30)),
+            unit: llmedometer_core::meter::Unit::Fraction,
+            raw: Some(90.0),
+            is_binding: false,
+        });
+        let mut d = balanced("deepseek", "DeepSeek", 70.0, Status::Active);
+        d.windows = vec![];
+        let out = render(&[a, d], no_color());
+        // The soonest reset anywhere wins, named with its provider + window.
+        assert!(
+            out.starts_with("next reset  Anthropic (Claude Max) \u{b7} 5-hour session in 42m"),
+            "got: {out}"
+        );
+    }
+
+    #[test]
+    fn render_has_no_next_reset_line_when_nothing_upcoming() {
+        // A balance-only provider reports no reset: no header line at all.
+        let d = balanced("deepseek", "DeepSeek", 70.0, Status::Active);
+        let out = render(&[d], no_color());
+        assert!(!out.contains("next reset"), "got: {out}");
+        assert!(out.starts_with("DeepSeek"), "got: {out}");
     }
 
     #[test]

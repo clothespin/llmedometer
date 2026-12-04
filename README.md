@@ -6,6 +6,7 @@ Providers: **Anthropic** (Claude Pro/Max), **OpenAI** (ChatGPT Plus/Pro via the 
 
 ```
 $ llmedomed
+next reset  Anthropic (Claude Max) · 5-hour session in 4h 27m
 Anthropic (Claude Max)
   5-hour session    #.......................   6%  resets 4h 27m
   7-day week        ############............  48%  resets 2d 19h *
@@ -69,6 +70,16 @@ The core model never invents a number the provider didn't send. Each provider re
 - **Balance** — an amount and currency, e.g. DeepSeek's prepaid balance, OpenRouter credits, ChatGPT extra-usage credits. A balance renders as a fraction only if you give it a `budget_usd` denominator; otherwise it's shown as an amount.
 - **Status** — `active` / `warning` / `rate_limited` / `unknown`. `unknown` means the fetch failed; the previous good reading is kept and marked degraded rather than flickering to empty.
 
+## Next reset: how long until you get more usage
+
+A subscription window is only half the story — the other half is *when the clock winds back*. Every display that has room shows the **next upcoming limit reset**: the soonest `reset_at` among windows the provider actually reported as future-dated.
+
+- **Console** — the snapshot opens with `next reset  Anthropic (Claude Max) · 5-hour session in 4h 27m`, naming the provider and window that reset first, so one line answers the question across all accounts. Omitted when nothing is upcoming (prepaid-only setups, or a degraded snapshot).
+- **Waybar** — the narrow version: an hourglass and hours+minutes appended to the bar for the provider being displayed — `S|███░░ 45% W|█░░░░ 13%  ⌛ 4h 27m`. Under an hour it drops the hours (`⌛ 27m`); a provider with no upcoming reset shows no segment, never a zero. The tooltip spells out the owner: `⌛ 3h 5m until anthropic 5-hour session resets`.
+- **Dashboard** — the header carries the global next reset (`⌛ 4h 27m`, provider in the tooltip) and each card counts down `resets in 4h 27m` from its own soonest window.
+
+Honesty applies as it does to every other number: a reset time comes from the provider, a reset already in the past is treated as stale rather than counted down, and a prepaid balance has no reset to show.
+
 ## Modes and flags
 
 | Flag | Effect |
@@ -104,6 +115,7 @@ The core model never invents a number the provider didn't send. Each provider re
                     "reset_at": "2026-09-20T03:59:59Z", "is_binding": true },
       "windows": [ { "label": "5-hour session", "value": 0.05, "reset_at": "…", "is_binding": false }, "…" ],
       "balance": null,
+      "next_reset_at": "2026-09-17T12:23:01Z",
       "notes": ["extra-usage credits: disabled (out_of_credits)"],
       "fetched_at": "2026-09-17T07:56:03Z"
     }
@@ -111,13 +123,16 @@ The core model never invents a number the provider didn't send. Each provider re
   "headline": "anthropic",
   "degraded": 0,
   "active": ["anthropic"],
-  "active_window_secs": 30.0
+  "active_window_secs": 30.0,
+  "next_reset": { "provider": "anthropic", "label": "5-hour session",
+                  "reset_at": "2026-09-17T12:23:01Z" }
 }
 ```
 
 - `headline` is the provider id in the worst state (rate-limited → warning → active), for single-slot displays.
 - `degraded` counts providers whose latest fetch failed.
 - `active` lists providers with traffic inside `active_window_secs` (next section).
+- `next_reset` is the soonest upcoming limit reset across all providers (`provider` + window `label` + `reset_at`), and each provider's `next_reset_at` is its own soonest — both omitted when nothing is upcoming, so the schema is unchanged for balance-only setups. Readers compute a live countdown from the timestamp; the daemon never writes a string that goes stale between polls.
 
 `--serve`, the tray, status-bar scripts — anything that wants the numbers — read this file and make **no API calls of their own**, so refreshing a bar every second costs nothing. `GET /api/state` on the dashboard returns the file verbatim (503 if it is missing or corrupt).
 

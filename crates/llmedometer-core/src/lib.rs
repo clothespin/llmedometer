@@ -23,5 +23,7 @@ pub use config::{
 pub use guard::{ApiGuard, Endpoint, Violation, ENDPOINTS};
 pub use meter::{BalanceReading, Capabilities, MeterReading, Status, Unit, WindowReading};
 pub use provider::{FetchContext, GuardedRequest, Provider, ProviderError};
-pub use statefile::{build, default_path, write_atomic, Headline, StateFile, StateProvider};
+pub use statefile::{
+    build, default_path, write_atomic, Headline, NextReset, StateFile, StateProvider,
+};
 pub use store::MeterStore;

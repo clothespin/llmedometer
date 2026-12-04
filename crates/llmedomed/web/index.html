@@ -57,6 +57,15 @@
     font-size: 13px;
     font-variant-numeric: tabular-nums;
   }
+  /* Next upcoming limit reset, across all providers: an hourglass + the
+     hours and minutes left, in the header where a glance lands first. */
+  #next {
+    color: var(--muted);
+    font-size: 13px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  #next .glyph { font-size: 12px; }
   #grid {
     max-width: 920px;
     margin: 0 auto;
@@ -204,6 +213,7 @@
   <div class="stale" id="stale">Connection to the meter lost — showing last known values</div>
   <header>
     <h1>llmedomed</h1>
+    <div id="next" hidden></div>
     <div id="meta">…</div>
   </header>
   <main id="grid" aria-live="polite"></main>
@@ -215,6 +225,7 @@ const POLL_MS = 2000;
 const grid = document.getElementById("grid");
 const empty = document.getElementById("empty");
 const meta = document.getElementById("meta");
+const nextEl = document.getElementById("next");
 const staleBar = document.getElementById("stale");
 
 // Map a status string to the CSS class name used on .dot / .fill.
@@ -341,16 +352,19 @@ function makeCard(p, activeSet) {
   badge.className = "badge" + (isActive ? " on" : "");
   badge.textContent = isActive ? "active now" : "idle";
 
-  // Compute the reset time from the binding window (or headline) if present.
-  let resetIso = null;
-  if (h && h.kind === "percent" && h.reset_at) resetIso = h.reset_at;
+  // The daemon publishes the soonest *upcoming* window reset per provider
+  // (`next_reset_at`); show it as a countdown, falling back to the binding
+  // window's clock time, and to nothing when the plan never resets (a balance).
+  let resetIso = p.next_reset_at || null;
   if (!resetIso && Array.isArray(p.windows)) {
     const binding = p.windows.find(w => w.is_binding) || p.windows[0];
     if (binding && binding.reset_at) resetIso = binding.reset_at;
   }
-  if (resetIso) {
+  if (p.next_reset_at) {
+    const left = humanDuration(new Date(p.next_reset_at).getTime() - Date.now());
+    reset.textContent = left ? "resets in " + left : "resets soon";
+  } else if (resetIso) {
     reset.textContent = "resets " + clockTime(resetIso);
-    reset.dataset.resetAt = resetIso;
   } else {
     reset.textContent = "";
   }
@@ -369,6 +383,30 @@ function render(state, activeSet) {
     ? "updated " + new Date(state.generated_at).toLocaleTimeString()
       + (state.degraded ? " · " + state.degraded + " degraded" : "")
     : "";
+  renderNextReset(state && state.next_reset);
+}
+
+// The global next-reset chip: hourglass + time left, with the owning provider
+// and window in the tooltip. Hidden when no plan reports an upcoming reset.
+function renderNextReset(nr) {
+  const at = nr && nr.reset_at ? new Date(nr.reset_at).getTime() : NaN;
+  const left = isNaN(at) ? "" : humanDuration(at - Date.now());
+  if (!left) {
+    nextEl.hidden = true;
+    nextEl.textContent = "";
+    return;
+  }
+  const name = (nr.provider || "").trim();
+  const label = (nr.label || "").trim();
+  nextEl.hidden = false;
+  nextEl.textContent = "";
+  const glyph = document.createElement("span");
+  glyph.className = "glyph";
+  glyph.textContent = "\u231B";
+  nextEl.append(glyph, " " + left);
+  nextEl.title = [name, label].filter(Boolean).join(" ")
+    ? "next limit reset: " + [name, label].filter(Boolean).join(" ")
+    : "next limit reset";
 }
 
 async function tick() {

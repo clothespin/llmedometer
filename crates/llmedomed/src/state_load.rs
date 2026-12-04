@@ -76,6 +76,10 @@ pub struct ProviderView {
     pub headline: Option<HeadlineView>,
     #[serde(default)]
     pub windows: Vec<WindowView>,
+    /// When this provider's soonest window resets (RFC3339), when it reports
+    /// one that is still in the future.
+    #[serde(default)]
+    pub next_reset_at: Option<String>,
     /// Free-form provider notes.
     #[serde(default)]
     #[allow(dead_code)]
@@ -83,6 +87,17 @@ pub struct ProviderView {
     #[serde(default)]
     #[allow(dead_code)]
     pub fetched_at: Option<String>,
+}
+
+/// The next upcoming limit reset across all providers, as published by the
+/// daemon (`statefile::NextReset`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct NextResetView {
+    pub provider: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub reset_at: Option<String>,
 }
 
 /// The whole on-disk snapshot, as read.
@@ -94,6 +109,9 @@ pub struct StateView {
     pub providers: Vec<ProviderView>,
     #[serde(default)]
     pub headline: Option<String>,
+    /// The soonest limit reset of any provider, when one is upcoming.
+    #[serde(default)]
+    pub next_reset: Option<NextResetView>,
     #[serde(default)]
     pub degraded: Option<i64>,
     #[serde(default)]

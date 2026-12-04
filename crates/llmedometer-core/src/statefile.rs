@@ -35,6 +35,11 @@ pub struct StateProvider {
     /// Balance, when the provider reports one (DeepSeek).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub balance: Option<BalanceReading>,
+    /// When this provider's soonest window limit resets (RFC3339), if it
+    /// reports one that is still in the future. Kept beside the windows so a
+    /// reader does not have to re-derive "soonest future reset" itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_reset_at: Option<String>,
     /// Free-form provider notes.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
@@ -78,6 +83,22 @@ pub struct WindowState {
     pub is_binding: bool,
 }
 
+/// The next upcoming limit reset across every provider on this machine — the
+/// one answer to "how long until I get more usage?" for subscription plans.
+///
+/// `reset_at` is RFC3339, so a reader with its own clock (the dashboard, a
+/// status bar) renders a live countdown from it rather than a snapshot string
+/// that goes stale between writes.
+#[derive(Debug, Clone, Serialize)]
+pub struct NextReset {
+    /// The provider id the reset belongs to (`anthropic`, `openai`, …).
+    pub provider: String,
+    /// The window label that resets (`"5-hour session"`).
+    pub label: String,
+    /// When that window's limit resets (RFC3339).
+    pub reset_at: String,
+}
+
 /// The whole on-disk snapshot.
 #[derive(Debug, Clone, Serialize)]
 pub struct StateFile {
@@ -97,6 +118,11 @@ pub struct StateFile {
     pub active: Vec<String>,
     /// The recency window (seconds) behind `active`.
     pub active_window_secs: f64,
+    /// The soonest limit reset across all providers, `None` when no provider
+    /// reported a future reset (prepaid-only setups, or a degraded snapshot).
+    /// Subscription plans only: a balance has no reset to count down to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_reset: Option<NextReset>,
 }
 
 /// Map a `Status` onto the string form stored in the state file.
@@ -111,6 +137,9 @@ pub fn status_str(s: Status) -> &'static str {
 
 /// Build a `StateFile` from the latest readings. Pure — no I/O.
 pub fn build(readings: &[MeterReading], active: &[String], active_window_secs: f64) -> StateFile {
+    // One clock reading for the whole snapshot, so "upcoming" means the same
+    // instant for every provider and the top-level pick is consistent.
+    let now = chrono::Utc::now();
     let mut providers: Vec<StateProvider> = readings
         .iter()
         .map(|r| StateProvider {
@@ -129,6 +158,10 @@ pub fn build(readings: &[MeterReading], active: &[String], active_window_secs: f
                 })
                 .collect(),
             balance: r.balance.clone(),
+            next_reset_at: r
+                .next_reset_at(now)
+                .and_then(|w| w.reset_at)
+                .map(|d| d.to_rfc3339()),
             notes: r.notes.clone(),
             fetched_at: r.fetched_at.to_rfc3339(),
         })
@@ -165,13 +198,35 @@ pub fn build(readings: &[MeterReading], active: &[String], active_window_secs: f
         .collect();
 
     StateFile {
-        generated_at: chrono::Utc::now().to_rfc3339(),
+        generated_at: now.to_rfc3339(),
         providers,
         headline,
         degraded,
         active,
         active_window_secs,
+        next_reset: next_reset_of(readings, now),
     }
+}
+
+/// The soonest future window reset across all readings, with its provider and
+/// window label — the global "next reset" a glance-anchored display leads with.
+/// `None` when no provider reports an upcoming reset.
+fn next_reset_of(
+    readings: &[MeterReading],
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<NextReset> {
+    readings
+        .iter()
+        .filter_map(|r| {
+            r.next_reset_at(now)
+                .and_then(|w| w.reset_at.map(|t| (t, r, w.label.clone())))
+        })
+        .min_by_key(|(t, _, _)| *t)
+        .map(|(t, r, label)| NextReset {
+            provider: r.provider.clone(),
+            label,
+            reset_at: t.to_rfc3339(),
+        })
 }
 
 impl StateProvider {
@@ -273,6 +328,110 @@ mod tests {
             notes: vec![],
             capabilities: Capabilities::default(),
         }
+    }
+
+    #[test]
+    fn next_reset_picks_soonest_future_window() {
+        let now = chrono::Utc::now();
+        let mut r = reading("anthropic", Status::Active);
+        r.windows = vec![
+            WindowReading::from_percent(
+                "7-day week",
+                13.0,
+                Some(now + chrono::Duration::days(6)),
+                false,
+            ),
+            WindowReading::from_percent(
+                "5-hour session",
+                45.0,
+                Some(now + chrono::Duration::hours(2)),
+                true,
+            ),
+            // A reset already in the past is stale, not upcoming.
+            WindowReading::from_percent(
+                "stale",
+                99.0,
+                Some(now - chrono::Duration::minutes(5)),
+                false,
+            ),
+        ];
+        let w = r.next_reset_at(now).expect("an upcoming reset");
+        assert_eq!(w.label, "5-hour session");
+    }
+
+    #[test]
+    fn next_reset_none_without_a_reported_reset() {
+        // A prepaid balance reports no window and no reset time: nothing to
+        // count down to.
+        let mut r = reading("deepseek", Status::Active);
+        r.windows = vec![WindowReading::from_percent("week", 10.0, None, true)];
+        assert!(r.next_reset_at(chrono::Utc::now()).is_none());
+    }
+
+    #[test]
+    fn build_publishes_next_reset_globally_and_per_provider() {
+        let now = chrono::Utc::now();
+        let mut a = reading("anthropic", Status::Active);
+        a.windows = vec![WindowReading::from_percent(
+            "5-hour session",
+            45.0,
+            Some(now + chrono::Duration::hours(9)),
+            true,
+        )];
+        let mut o = reading("openai", Status::Active);
+        o.windows = vec![
+            WindowReading::from_percent(
+                "secondary week",
+                5.0,
+                Some(now + chrono::Duration::days(3)),
+                false,
+            ),
+            WindowReading::from_percent(
+                "primary window",
+                30.0,
+                Some(now + chrono::Duration::hours(4)),
+                true,
+            ),
+        ];
+        let s = build(&[a, o], &[], 15.0);
+
+        // Global: the soonest across every provider, with its owner + label.
+        let nr = s.next_reset.clone().expect("a next reset");
+        assert_eq!(nr.provider, "openai");
+        assert_eq!(nr.label, "primary window");
+        assert!(nr.reset_at.len() > 10);
+
+        // Per provider: each one's own soonest, so a bar can count down for
+        // the provider it is displaying.
+        let by = |id: &str| {
+            s.providers
+                .iter()
+                .find(|p| p.id == id)
+                .unwrap()
+                .next_reset_at
+                .clone()
+        };
+        assert!(by("anthropic").is_some());
+        assert!(by("openai").is_some());
+    }
+
+    #[test]
+    fn next_reset_absent_when_nothing_upcoming() {
+        let now = chrono::Utc::now();
+        let mut r = reading("anthropic", Status::Active);
+        r.windows = vec![WindowReading::from_percent(
+            "5-hour session",
+            45.0,
+            Some(now - chrono::Duration::hours(1)),
+            true,
+        )];
+        let s = build(&[r], &[], 15.0);
+        assert!(s.next_reset.is_none());
+        assert!(s.providers[0].next_reset_at.is_none());
+        let raw = serde_json::to_string(&s).unwrap();
+        // `skip_serializing_if` keeps the schema unchanged for balance-only setups.
+        assert!(!raw.contains("\"next_reset\""));
+        assert!(!raw.contains("\"next_reset_at\""));
     }
 
     #[test]

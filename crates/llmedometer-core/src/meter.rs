@@ -158,6 +158,23 @@ pub struct MeterReading {
 }
 
 impl MeterReading {
+    /// The subscription window whose limit resets soonest from `now` — the one
+    /// a "resets in 4h 27m" countdown should track.
+    ///
+    /// Only a reset the provider actually reported, and that is still in the
+    /// future, counts: a prepaid balance (DeepSeek, OpenRouter credits) has no
+    /// window and therefore no reset, and a reset already in the past is not
+    /// "upcoming" (it is stale data, not a countdown). Returns `None` when this
+    /// provider has no future reset to show.
+    pub fn next_reset_at(&self, now: DateTime<Utc>) -> Option<&WindowReading> {
+        self.windows
+            .iter()
+            .filter_map(|w| w.reset_at.map(|t| (t, w)))
+            .filter(|(t, _)| *t > now)
+            .min_by_key(|(t, _)| *t)
+            .map(|(_, w)| w)
+    }
+
     /// The most-consumed window, if any — the number a gauge should lead with.
     pub fn headline_window(&self) -> Option<&WindowReading> {
         // Prefer the provider-flagged binding window, else the largest.
