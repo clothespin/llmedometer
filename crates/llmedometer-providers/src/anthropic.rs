@@ -15,7 +15,7 @@
 
 use chrono::{DateTime, Utc};
 use llmedometer_core::config::AnthropicCfg;
-use llmedometer_core::meter::{Capabilities, MeterReading, Status, Unit, WindowReading};
+use llmedometer_core::meter::{Capabilities, MeterReading, Status, WindowReading};
 use llmedometer_core::provider::{FetchContext, Provider, ProviderError};
 
 /// The beta header the OAuth usage endpoint requires.
@@ -295,12 +295,6 @@ fn parse_iso(s: Option<&str>) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(s)
         .ok()
         .map(|dt| dt.with_timezone(&Utc))
-}
-
-// Keep the `Unit` import meaningful for future absolute-count providers.
-#[allow(dead_code)]
-fn _unit_ref() -> Unit {
-    Unit::Fraction
 }
 
 #[cfg(test)]

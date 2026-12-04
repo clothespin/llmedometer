@@ -350,7 +350,10 @@ mod tests {
         ];
         assert_eq!(primary(&rs).unwrap().provider, "openai");
         // An exact tie resolves to the earlier id, so the icon never jitters.
-        let rs = [named("anthropic", Status::Warning, 85.0), named("openai", Status::Warning, 85.0)];
+        let rs = [
+            named("anthropic", Status::Warning, 85.0),
+            named("openai", Status::Warning, 85.0),
+        ];
         assert_eq!(primary(&rs).unwrap().provider, "anthropic");
     }
 

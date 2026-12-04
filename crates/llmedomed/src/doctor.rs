@@ -173,29 +173,24 @@ fn missing_line(p: &Probe, color: bool) -> String {
 /// Human fix hint for a provider whose credential resolved but whose live fetch
 /// failed. Only auth-style failures get a concrete remedy; others are
 /// already self-explanatory.
+/// D1: the hints come from the registry's `Kind` table (`Probe` carries them),
+/// so `doctor.rs` never matches on a provider id — adding a provider cannot
+/// leave this file silently returning `None` for it.
 fn fix_hint(p: &Probe, err: &llmedometer_core::provider::ProviderError) -> Option<String> {
     use llmedometer_core::provider::ProviderError as E;
     match err {
-        E::Auth(_) => match p.id {
-            "anthropic" => Some("re-authenticate Claude Code (the token in ~/.claude/.credentials.json is expired or invalid)".into()),
-            "openai" => Some("run `codex login` to refresh the ChatGPT OAuth token in ~/.codex/auth.json".into()),
-            "deepseek" => Some("check the DEEPSEEK_API_KEY / `api_key` value against platform.deepseek.com".into()),
-            "openrouter" => Some("check the OPENROUTER_API_KEY / `api_key` value against openrouter.ai".into()),
-            _ => None,
-        },
+        E::Auth(_) if !p.auth_fix_hint.is_empty() => Some(p.auth_fix_hint.to_string()),
         _ => None,
     }
 }
 
 /// Human hint for a provider with no resolvable credential.
 fn detect_hint(p: &Probe) -> Option<String> {
-    Some(match p.id {
-        "anthropic" => "log in to Claude Code, or set ANTHROPIC_OAUTH_TOKEN".into(),
-        "openai" => "run `codex login`, or set OPENAI_ACCESS_TOKEN + OPENAI_ACCOUNT_ID".into(),
-        "deepseek" => "set DEEPSEEK_API_KEY (or `api_key` in config)".into(),
-        "openrouter" => "set OPENROUTER_API_KEY (or `api_key` in config)".into(),
-        _ => return None,
-    })
+    if p.detect_hint.is_empty() {
+        None
+    } else {
+        Some(p.detect_hint.to_string())
+    }
 }
 
 /// One line summarizing what a working provider reported.

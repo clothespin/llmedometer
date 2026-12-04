@@ -4,7 +4,7 @@
 //! adding a `ProviderCfg` variant in core, (2) writing its provider module, and
 //! (3) matching on it in `from_config` (the explicit list), `auto_detect`
 //! (the credential-probe list), and the live path (`resolve_cfg` / the
-//! `LiveProvider` impls).
+//! `Kind` table rows).
 //!
 //! # Startup vs. live paths
 //!
@@ -51,7 +51,7 @@ impl NamedProvider {
 /// The outcome of a single provider cycle: the id, the display name, and either
 /// a real reading or the error that produced the degraded reading.
 ///
-/// `LiveProvider::read` returns a `LiveReading::Degraded` carrying the `error`
+/// A fetch failure returns a `LiveReading::Degraded` carrying the `error`
 /// so the caller can apply rate-limit backoff; the display just needs the
 /// `reading`.
 pub enum LiveReading {
@@ -73,93 +73,251 @@ pub enum LiveReading {
     },
 }
 
-/// A provider for the live (watch/tray) path. `resolve` is invoked **every
-/// cycle** — it re-reads config / env / credential files and hands back a
-/// freshly built provider with current credentials — or `None` when the
-/// credential can't be resolved right now (provider absent / logged out).
-pub trait LiveProvider {
-    /// Re-resolve this provider's credential and build a provider ready to
-    /// `fetch`. Called once per refresh cycle.
-    fn resolve(&self) -> Option<Box<dyn Provider>>;
+/// Everything `registry.rs` needs to know about one provider kind.
+///
+/// D1: this table **is** the extension seam. Adding a provider means the
+/// `ProviderCfg` variant in core plus one row here — `from_config`,
+/// `auto_detect`, `probe`, the live cycles, the `AuthGate` material, the
+/// activity hosts, and the `--doctor` hints are all loops over `KINDS` and
+/// never match on the enum. `kind_for` is the single variant→row mapping the
+/// serde-tagged enum forces; nothing else dispatches on the variant.
+struct Kind {
+    id: &'static str,
+    display: &'static str,
+    /// Build from the config variant, keeping the error (startup + `--doctor`).
+    build: fn(&ProviderCfg) -> Result<Box<dyn Provider>, ProviderError>,
+    /// Build from the config variant, logging and returning `None` when the
+    /// credential is absent this cycle (the live path's semantics).
+    resolve: fn(&ProviderCfg) -> Option<Box<dyn Provider>>,
+    /// Raw credential material for the `AuthGate` fingerprint.
+    material: fn(&ProviderCfg) -> Option<String>,
+    /// The variant's configured `base_url` override, if any.
+    base_url: fn(&ProviderCfg) -> Option<String>,
+    /// The variant with all-default settings (auto-detect's starting point).
+    default_cfg: fn() -> ProviderCfg,
+    /// Build with pure defaults — no config entry (auto-detect, `--doctor`).
+    detect: fn() -> Result<Box<dyn Provider>, ProviderError>,
+    /// Default activity hosts (the inference surface); `base_url` is added
+    /// alongside by `activity_targets`.
+    hosts: &'static [&'static str],
+    /// `--doctor`: how to fix an `Auth` failure on this provider.
+    auth_fix_hint: &'static str,
+    /// `--doctor`: how to make this provider detectable at all.
+    detect_hint: &'static str,
 }
 
-impl LiveProvider for AnthropicCfg {
-    fn resolve(&self) -> Option<Box<dyn Provider>> {
-        match AnthropicProvider::resolve_token(self) {
-            Ok(t) => Some(Box::new(AnthropicProvider::new(
-                t,
-                self.base_url.clone(),
-                Some("Anthropic (Claude Max)".to_string()),
-            ))),
-            Err(e) => {
-                eprintln!("llmedomed: Anthropic: {e}");
-                None
-            }
-        }
-    }
+fn build_anthropic(a: &AnthropicCfg) -> Result<Box<dyn Provider>, ProviderError> {
+    Ok(Box::new(AnthropicProvider::new(
+        AnthropicProvider::resolve_token(a)?,
+        a.base_url.clone(),
+        Some("Anthropic (Claude Max)".to_string()),
+    )))
 }
-impl LiveProvider for OpenAiCfg {
-    fn resolve(&self) -> Option<Box<dyn Provider>> {
-        match OpenAiProvider::resolve_creds(self) {
-            Ok((t, a)) => Some(Box::new(OpenAiProvider::new(
-                t,
-                a,
-                self.base_url.clone(),
-                Some("ChatGPT (OpenAI)".to_string()),
-            ))),
-            Err(e) => {
-                eprintln!("llmedomed: ChatGPT (OpenAI): {e}");
-                None
-            }
-        }
-    }
+fn build_openai(o: &OpenAiCfg) -> Result<Box<dyn Provider>, ProviderError> {
+    let (t, a) = OpenAiProvider::resolve_creds(o)?;
+    Ok(Box::new(OpenAiProvider::new(
+        t,
+        a,
+        o.base_url.clone(),
+        Some("ChatGPT (OpenAI)".to_string()),
+    )))
 }
-impl LiveProvider for DeepSeekCfg {
-    fn resolve(&self) -> Option<Box<dyn Provider>> {
-        match DeepSeekProvider::resolve_key(self) {
-            Ok(k) => Some(Box::new(DeepSeekProvider::new(
-                k,
-                self.base_url.clone(),
-                self.budget_usd,
-                Some("DeepSeek".to_string()),
-            ))),
-            Err(e) => {
-                eprintln!("llmedomed: DeepSeek: {e}");
-                None
-            }
-        }
-    }
+fn build_deepseek(d: &DeepSeekCfg) -> Result<Box<dyn Provider>, ProviderError> {
+    Ok(Box::new(DeepSeekProvider::new(
+        DeepSeekProvider::resolve_key(d)?,
+        d.base_url.clone(),
+        d.budget_usd,
+        Some("DeepSeek".to_string()),
+    )))
 }
-impl LiveProvider for OpenRouterCfg {
-    fn resolve(&self) -> Option<Box<dyn Provider>> {
-        match OpenRouterProvider::resolve_key(self) {
-            Ok(k) => Some(Box::new(OpenRouterProvider::new(
-                k,
-                self.base_url.clone(),
-                self.budget_usd,
-                Some("OpenRouter".to_string()),
-            ))),
-            Err(e) => {
-                eprintln!("llmedomed: OpenRouter: {e}");
-                None
-            }
-        }
-    }
+fn build_openrouter(r: &OpenRouterCfg) -> Result<Box<dyn Provider>, ProviderError> {
+    Ok(Box::new(OpenRouterProvider::new(
+        OpenRouterProvider::resolve_key(r)?,
+        r.base_url.clone(),
+        r.budget_usd,
+        Some("OpenRouter".to_string()),
+    )))
 }
-impl LiveProvider for IncoCfg {
-    fn resolve(&self) -> Option<Box<dyn Provider>> {
-        match IncoProvider::resolve_key(self) {
-            Ok(k) => Some(Box::new(IncoProvider::new(
-                k,
-                self.base_url.clone(),
-                Some("Inco".to_string()),
-            ))),
-            Err(e) => {
-                eprintln!("llmedomed: Inco: {e}");
-                None
-            }
-        }
-    }
+fn build_inco(i: &IncoCfg) -> Result<Box<dyn Provider>, ProviderError> {
+    Ok(Box::new(IncoProvider::new(
+        IncoProvider::resolve_key(i)?,
+        i.base_url.clone(),
+        Some("Inco".to_string()),
+    )))
+}
+
+/// The live path's resolve shape: re-read the credential, log and `None` when
+/// it is absent this cycle (the provider is "not in use", not an error).
+fn live_of(
+    built: Result<Box<dyn Provider>, ProviderError>,
+    display: &str,
+) -> Option<Box<dyn Provider>> {
+    built
+        .map_err(|e| eprintln!("llmedomed: {display}: {e}"))
+        .ok()
+}
+fn material_anthropic(a: &AnthropicCfg) -> Option<String> {
+    AnthropicProvider::resolve_token(a).ok()
+}
+fn material_openai(o: &OpenAiCfg) -> Option<String> {
+    OpenAiProvider::resolve_creds(o)
+        .ok()
+        .map(|(t, a)| format!("{t}\u{1f}{a}"))
+}
+fn material_deepseek(d: &DeepSeekCfg) -> Option<String> {
+    DeepSeekProvider::resolve_key(d).ok()
+}
+fn material_openrouter(r: &OpenRouterCfg) -> Option<String> {
+    OpenRouterProvider::resolve_key(r).ok()
+}
+fn material_inco(i: &IncoCfg) -> Option<String> {
+    IncoProvider::resolve_key(i).ok()
+}
+
+const KINDS: &[Kind] = &[
+    Kind {
+        id: "anthropic",
+        display: "Anthropic (Claude Max)",
+        build: |p| match p {
+            ProviderCfg::Anthropic(c) => build_anthropic(c),
+            _ => unreachable!("kind/variant mismatch"),
+        },
+        resolve: |p| match p {
+            ProviderCfg::Anthropic(c) => live_of(build_anthropic(c), "Anthropic (Claude Max)"),
+            _ => None,
+        },
+        material: |p| match p {
+            ProviderCfg::Anthropic(c) => material_anthropic(c),
+            _ => None,
+        },
+        base_url: |p| match p {
+            ProviderCfg::Anthropic(c) => c.base_url.clone(),
+            _ => None,
+        },
+        default_cfg: || ProviderCfg::Anthropic(AnthropicCfg::default()),
+        detect: || build_anthropic(&AnthropicCfg::default()),
+        hosts: &["https://api.anthropic.com"],
+        auth_fix_hint: "re-authenticate Claude Code (the token in ~/.claude/.credentials.json is expired or invalid)",
+        detect_hint: "log in to Claude Code, or set ANTHROPIC_OAUTH_TOKEN",
+    },
+    Kind {
+        id: "openai",
+        display: "ChatGPT (OpenAI)",
+        build: |p| match p {
+            ProviderCfg::OpenAi(c) => build_openai(c),
+            _ => unreachable!("kind/variant mismatch"),
+        },
+        resolve: |p| match p {
+            ProviderCfg::OpenAi(c) => live_of(build_openai(c), "ChatGPT (OpenAI)"),
+            _ => None,
+        },
+        material: |p| match p {
+            ProviderCfg::OpenAi(c) => material_openai(c),
+            _ => None,
+        },
+        base_url: |p| match p {
+            ProviderCfg::OpenAi(c) => c.base_url.clone(),
+            _ => None,
+        },
+        default_cfg: || ProviderCfg::OpenAi(OpenAiCfg::default()),
+        detect: || build_openai(&OpenAiCfg::default()),
+        hosts: &["https://chatgpt.com", "https://api.openai.com"],
+        auth_fix_hint: "run `codex login` to refresh the ChatGPT OAuth token in ~/.codex/auth.json",
+        detect_hint: "run `codex login`, or set OPENAI_ACCESS_TOKEN + OPENAI_ACCOUNT_ID",
+    },
+    Kind {
+        id: "deepseek",
+        display: "DeepSeek",
+        build: |p| match p {
+            ProviderCfg::DeepSeek(c) => build_deepseek(c),
+            _ => unreachable!("kind/variant mismatch"),
+        },
+        resolve: |p| match p {
+            ProviderCfg::DeepSeek(c) => live_of(build_deepseek(c), "DeepSeek"),
+            _ => None,
+        },
+        material: |p| match p {
+            ProviderCfg::DeepSeek(c) => material_deepseek(c),
+            _ => None,
+        },
+        base_url: |p| match p {
+            ProviderCfg::DeepSeek(c) => c.base_url.clone(),
+            _ => None,
+        },
+        default_cfg: || ProviderCfg::DeepSeek(DeepSeekCfg::default()),
+        detect: || build_deepseek(&DeepSeekCfg::default()),
+        hosts: &["https://api.deepseek.com"],
+        auth_fix_hint: "check the DEEPSEEK_API_KEY / `api_key` value against platform.deepseek.com",
+        detect_hint: "set DEEPSEEK_API_KEY (or `api_key` in config)",
+    },
+    Kind {
+        id: "openrouter",
+        display: "OpenRouter",
+        build: |p| match p {
+            ProviderCfg::OpenRouter(c) => build_openrouter(c),
+            _ => unreachable!("kind/variant mismatch"),
+        },
+        resolve: |p| match p {
+            ProviderCfg::OpenRouter(c) => live_of(build_openrouter(c), "OpenRouter"),
+            _ => None,
+        },
+        material: |p| match p {
+            ProviderCfg::OpenRouter(c) => material_openrouter(c),
+            _ => None,
+        },
+        base_url: |p| match p {
+            ProviderCfg::OpenRouter(c) => c.base_url.clone(),
+            _ => None,
+        },
+        default_cfg: || ProviderCfg::OpenRouter(OpenRouterCfg::default()),
+        detect: || build_openrouter(&OpenRouterCfg::default()),
+        hosts: &["https://openrouter.ai"],
+        auth_fix_hint: "check the OPENROUTER_API_KEY / `api_key` value against openrouter.ai",
+        detect_hint: "set OPENROUTER_API_KEY (or `api_key` in config)",
+    },
+    Kind {
+        id: "inco",
+        display: "Inco",
+        build: |p| match p {
+            ProviderCfg::Inco(c) => build_inco(c),
+            _ => unreachable!("kind/variant mismatch"),
+        },
+        resolve: |p| match p {
+            ProviderCfg::Inco(c) => live_of(build_inco(c), "Inco"),
+            _ => None,
+        },
+        material: |p| match p {
+            ProviderCfg::Inco(c) => material_inco(c),
+            _ => None,
+        },
+        base_url: |p| match p {
+            ProviderCfg::Inco(c) => c.base_url.clone(),
+            _ => None,
+        },
+        default_cfg: || ProviderCfg::Inco(IncoCfg::default()),
+        detect: || build_inco(&IncoCfg::default()),
+        hosts: &["https://api.inco.ai"],
+        // Inco reads its key from the same store as the harnesses, so there is
+        // no standalone env fallback to suggest.
+        auth_fix_hint: "",
+        detect_hint: "",
+    },
+];
+
+/// The one variant→row mapping the serde-tagged enum requires. Every other
+/// seam reads a field off the returned `Kind`.
+fn kind_for(p: &ProviderCfg) -> &'static Kind {
+    let id = match p {
+        ProviderCfg::Anthropic(_) => "anthropic",
+        ProviderCfg::OpenAi(_) => "openai",
+        ProviderCfg::DeepSeek(_) => "deepseek",
+        ProviderCfg::OpenRouter(_) => "openrouter",
+        ProviderCfg::Inco(_) => "inco",
+    };
+    KINDS
+        .iter()
+        .find(|k| k.id == id)
+        .expect("kind table covers every variant")
 }
 
 /// Build the explicit configured providers, resolving credentials **once**
@@ -168,87 +326,15 @@ impl LiveProvider for IncoCfg {
 pub fn from_config(cfg: &Config) -> Vec<NamedProvider> {
     let mut out = Vec::new();
     for p in &cfg.providers {
-        match p {
-            ProviderCfg::Anthropic(acfg) => match AnthropicProvider::resolve_token(acfg) {
-                Ok(token) => {
-                    let prov = AnthropicProvider::new(
-                        token,
-                        acfg.base_url.clone(),
-                        Some("Anthropic (Claude Max)".to_string()),
-                    );
-                    out.push(NamedProvider {
-                        id: prov.id().to_string(),
-                        provider: Box::new(prov),
-                    });
-                }
-                Err(e) => {
-                    eprintln!("llmedometer: skipping Anthropic — {e}");
-                }
-            },
-            ProviderCfg::OpenAi(ocfg) => match OpenAiProvider::resolve_creds(ocfg) {
-                Ok((token, account)) => {
-                    let prov = OpenAiProvider::new(
-                        token,
-                        account,
-                        ocfg.base_url.clone(),
-                        Some("ChatGPT (OpenAI)".to_string()),
-                    );
-                    out.push(NamedProvider {
-                        id: prov.id().to_string(),
-                        provider: Box::new(prov),
-                    });
-                }
-                Err(e) => {
-                    eprintln!("llmedometer: skipping OpenAI/ChatGPT — {e}");
-                }
-            },
-            ProviderCfg::DeepSeek(dcfg) => match DeepSeekProvider::resolve_key(dcfg) {
-                Ok(key) => {
-                    let prov = DeepSeekProvider::new(
-                        key,
-                        dcfg.base_url.clone(),
-                        dcfg.budget_usd,
-                        Some("DeepSeek".to_string()),
-                    );
-                    out.push(NamedProvider {
-                        id: prov.id().to_string(),
-                        provider: Box::new(prov),
-                    });
-                }
-                Err(e) => {
-                    eprintln!("llmedometer: skipping DeepSeek — {e}");
-                }
-            },
-            ProviderCfg::OpenRouter(ocfg) => match OpenRouterProvider::resolve_key(ocfg) {
-                Ok(key) => {
-                    let prov = OpenRouterProvider::new(
-                        key,
-                        ocfg.base_url.clone(),
-                        ocfg.budget_usd,
-                        Some("OpenRouter".to_string()),
-                    );
-                    out.push(NamedProvider {
-                        id: prov.id().to_string(),
-                        provider: Box::new(prov),
-                    });
-                }
-                Err(e) => {
-                    eprintln!("llmedometer: skipping OpenRouter — {e}");
-                }
-            },
-            ProviderCfg::Inco(icfg) => match IncoProvider::resolve_key(icfg) {
-                Ok(key) => {
-                    let prov =
-                        IncoProvider::new(key, icfg.base_url.clone(), Some("Inco".to_string()));
-                    out.push(NamedProvider {
-                        id: prov.id().to_string(),
-                        provider: Box::new(prov),
-                    });
-                }
-                Err(e) => {
-                    eprintln!("llmedometer: skipping Inco — {e}");
-                }
-            },
+        let k = kind_for(p);
+        // Startup semantics: one bad credential warns and skips this provider,
+        // never the whole set.
+        match (k.build)(p) {
+            Ok(provider) => out.push(NamedProvider {
+                id: k.id.to_string(),
+                provider,
+            }),
+            Err(e) => eprintln!("llmedometer: skipping {} — {e}", k.display),
         }
     }
     out
@@ -343,13 +429,7 @@ fn live_cycle_all(
 /// Resolve a config variant to a freshly built provider (re-reading config /
 /// env / credential files), dispatching on the `ProviderCfg` variant.
 fn resolve_cfg(p: &ProviderCfg) -> Option<Box<dyn Provider>> {
-    match p {
-        ProviderCfg::Anthropic(acfg) => acfg.resolve(),
-        ProviderCfg::OpenAi(ocfg) => ocfg.resolve(),
-        ProviderCfg::DeepSeek(dcfg) => dcfg.resolve(),
-        ProviderCfg::OpenRouter(ocfg) => ocfg.resolve(),
-        ProviderCfg::Inco(icfg) => icfg.resolve(),
-    }
+    (kind_for(p).resolve)(p)
 }
 
 /// The raw credential material for a config variant, as an opaque string (the
@@ -359,28 +439,7 @@ fn resolve_cfg(p: &ProviderCfg) -> Option<Box<dyn Provider>> {
 /// fingerprint, so a block on one applies to the other; a refresh changes the
 /// material and lifts the block.
 fn credential_material(p: &ProviderCfg) -> Option<String> {
-    match p {
-        ProviderCfg::Anthropic(acfg) => match AnthropicProvider::resolve_token(acfg) {
-            Ok(t) => Some(t),
-            Err(_) => None,
-        },
-        ProviderCfg::OpenAi(ocfg) => match OpenAiProvider::resolve_creds(ocfg) {
-            Ok((t, a)) => Some(format!("{t}\u{1f}{a}")),
-            Err(_) => None,
-        },
-        ProviderCfg::DeepSeek(dcfg) => match DeepSeekProvider::resolve_key(dcfg) {
-            Ok(k) => Some(k),
-            Err(_) => None,
-        },
-        ProviderCfg::OpenRouter(ocfg) => match OpenRouterProvider::resolve_key(ocfg) {
-            Ok(k) => Some(k),
-            Err(_) => None,
-        },
-        ProviderCfg::Inco(icfg) => match IncoProvider::resolve_key(icfg) {
-            Ok(k) => Some(k),
-            Err(_) => None,
-        },
-    }
+    (kind_for(p).material)(p)
 }
 
 /// Run one provider's cycle: gate check, resolve, fetch, and record the result.
@@ -485,20 +544,11 @@ fn commit_stage(
 pub fn activity_targets(cfg: &Config) -> Vec<(String, String, u16)> {
     let mut out: Vec<(String, String, u16)> = Vec::new();
     for p in &cfg.providers {
-        let id = provider_id(p);
-        let (defaults, base): (&[&str], &Option<String>) = match p {
-            ProviderCfg::Anthropic(c) => (&["https://api.anthropic.com"], &c.base_url),
-            ProviderCfg::OpenAi(c) => (
-                &["https://chatgpt.com", "https://api.openai.com"],
-                &c.base_url,
-            ),
-            ProviderCfg::DeepSeek(c) => (&["https://api.deepseek.com"], &c.base_url),
-            ProviderCfg::OpenRouter(c) => (&["https://openrouter.ai"], &c.base_url),
-            ProviderCfg::Inco(c) => (&["https://api.inco.ai"], &c.base_url),
-        };
-        for url in defaults.iter().copied().chain(base.as_deref()) {
+        let k = kind_for(p);
+        let base = (k.base_url)(p);
+        for url in k.hosts.iter().copied().chain(base.as_deref()) {
             if let Some((host, port)) = llmedometer_core::active::host_port_of(url) {
-                let entry = (id.clone(), host, port);
+                let entry = (k.id.to_string(), host, port);
                 if !out.contains(&entry) {
                     out.push(entry);
                 }
@@ -510,13 +560,7 @@ pub fn activity_targets(cfg: &Config) -> Vec<(String, String, u16)> {
 
 /// Stable provider id for a config variant (matches `from_config`).
 fn provider_id(p: &ProviderCfg) -> String {
-    match p {
-        ProviderCfg::Anthropic(_) => "anthropic".to_string(),
-        ProviderCfg::OpenAi(_) => "openai".to_string(),
-        ProviderCfg::DeepSeek(_) => "deepseek".to_string(),
-        ProviderCfg::OpenRouter(_) => "openrouter".to_string(),
-        ProviderCfg::Inco(_) => "inco".to_string(),
-    }
+    kind_for(p).id.to_string()
 }
 
 /// A stable hash of a single resolved credential (a token or an API key).
@@ -597,13 +641,7 @@ impl AuthGate {
 
 /// Human display name for a config variant (matches what `from_config` sets).
 fn display_name(p: &ProviderCfg) -> String {
-    match p {
-        ProviderCfg::Anthropic(_) => "Anthropic (Claude Max)".to_string(),
-        ProviderCfg::OpenAi(_) => "ChatGPT (OpenAI)".to_string(),
-        ProviderCfg::DeepSeek(_) => "DeepSeek".to_string(),
-        ProviderCfg::OpenRouter(_) => "OpenRouter".to_string(),
-        ProviderCfg::Inco(_) => "Inco".to_string(),
-    }
+    kind_for(p).display.to_string()
 }
 
 /// A `status: Unknown` reading recording why a fetch failed, so displays show
@@ -638,6 +676,11 @@ pub struct Probe {
     /// The live fetch result: `Ok(reading)` when working, `Err(error)` when
     /// the credential was resolved but the provider rejected the request.
     pub fetch: Option<Result<MeterReading, ProviderError>>,
+    /// `--doctor`: how to fix an `Auth` failure (D1: carried by the table, so
+    /// `doctor.rs` never matches on the provider id).
+    pub auth_fix_hint: &'static str,
+    /// `--doctor`: how to make this provider detectable at all.
+    pub detect_hint: &'static str,
 }
 
 /// Probe every provider llmedometer knows about, end to end: resolve the
@@ -655,161 +698,38 @@ pub struct Probe {
 /// endpoint reported "working" while the real configured proxy was broken, and
 /// an explicit `token = "…"` was ignored in favor of file lookup.
 pub fn probe(ctx: &FetchContext, cfg: &Config) -> Vec<Probe> {
-    let mut out = Vec::new();
-    let a = cfg
-        .providers
+    // One row per known kind; a configured provider is probed with its own
+    // overrides (O4), an unconfigured one with defaults.
+    KINDS
         .iter()
-        .find_map(|p| match p {
-            ProviderCfg::Anthropic(c) => Some(c.clone()),
-            _ => None,
+        .map(|k| {
+            let configured = cfg.providers.iter().find(|p| kind_for(p).id == k.id);
+            let built = match configured {
+                Some(p) => (k.build)(p),
+                None => (k.detect)(),
+            };
+            match built {
+                Ok(provider) => Probe {
+                    id: k.id,
+                    display_name: k.display,
+                    cred_resolved: true,
+                    cred_error: None,
+                    fetch: Some(provider.fetch(ctx)),
+                    auth_fix_hint: k.auth_fix_hint,
+                    detect_hint: k.detect_hint,
+                },
+                Err(e) => Probe {
+                    id: k.id,
+                    display_name: k.display,
+                    cred_resolved: false,
+                    cred_error: Some(e.to_string()),
+                    fetch: None,
+                    auth_fix_hint: k.auth_fix_hint,
+                    detect_hint: k.detect_hint,
+                },
+            }
         })
-        .unwrap_or_default();
-    match AnthropicProvider::resolve_token(&a) {
-        Ok(token) => out.push(Probe {
-            id: "anthropic",
-            display_name: "Anthropic (Claude Max)",
-            cred_resolved: true,
-            cred_error: None,
-            fetch: Some(
-                AnthropicProvider::new(
-                    token,
-                    a.base_url.clone(),
-                    Some("Anthropic (Claude Max)".to_string()),
-                )
-                .fetch(ctx),
-            ),
-        }),
-        Err(e) => out.push(Probe {
-            id: "anthropic",
-            display_name: "Anthropic (Claude Max)",
-            cred_resolved: false,
-            cred_error: Some(e.to_string()),
-            fetch: None,
-        }),
-    }
-    let o = cfg
-        .providers
-        .iter()
-        .find_map(|p| match p {
-            ProviderCfg::OpenAi(c) => Some(c.clone()),
-            _ => None,
-        })
-        .unwrap_or_default();
-    match OpenAiProvider::resolve_creds(&o) {
-        Ok((token, account)) => out.push(Probe {
-            id: "openai",
-            display_name: "ChatGPT (OpenAI)",
-            cred_resolved: true,
-            cred_error: None,
-            fetch: Some(
-                OpenAiProvider::new(
-                    token,
-                    account,
-                    o.base_url.clone(),
-                    Some("ChatGPT (OpenAI)".to_string()),
-                )
-                .fetch(ctx),
-            ),
-        }),
-        Err(e) => out.push(Probe {
-            id: "openai",
-            display_name: "ChatGPT (OpenAI)",
-            cred_resolved: false,
-            cred_error: Some(e.to_string()),
-            fetch: None,
-        }),
-    }
-    let d = cfg
-        .providers
-        .iter()
-        .find_map(|p| match p {
-            ProviderCfg::DeepSeek(c) => Some(c.clone()),
-            _ => None,
-        })
-        .unwrap_or_default();
-    match DeepSeekProvider::resolve_key(&d) {
-        Ok(key) => out.push(Probe {
-            id: "deepseek",
-            display_name: "DeepSeek",
-            cred_resolved: true,
-            cred_error: None,
-            fetch: Some(
-                DeepSeekProvider::new(
-                    key,
-                    d.base_url.clone(),
-                    d.budget_usd,
-                    Some("DeepSeek".to_string()),
-                )
-                .fetch(ctx),
-            ),
-        }),
-        Err(e) => out.push(Probe {
-            id: "deepseek",
-            display_name: "DeepSeek",
-            cred_resolved: false,
-            cred_error: Some(e.to_string()),
-            fetch: None,
-        }),
-    }
-    let r = cfg
-        .providers
-        .iter()
-        .find_map(|p| match p {
-            ProviderCfg::OpenRouter(c) => Some(c.clone()),
-            _ => None,
-        })
-        .unwrap_or_default();
-    match OpenRouterProvider::resolve_key(&r) {
-        Ok(key) => out.push(Probe {
-            id: "openrouter",
-            display_name: "OpenRouter",
-            cred_resolved: true,
-            cred_error: None,
-            fetch: Some(
-                OpenRouterProvider::new(
-                    key,
-                    r.base_url.clone(),
-                    r.budget_usd,
-                    Some("OpenRouter".to_string()),
-                )
-                .fetch(ctx),
-            ),
-        }),
-        Err(e) => out.push(Probe {
-            id: "openrouter",
-            display_name: "OpenRouter",
-            cred_resolved: false,
-            cred_error: Some(e.to_string()),
-            fetch: None,
-        }),
-    }
-    let i = cfg
-        .providers
-        .iter()
-        .find_map(|p| match p {
-            ProviderCfg::Inco(c) => Some(c.clone()),
-            _ => None,
-        })
-        .unwrap_or_default();
-    match IncoProvider::resolve_key(&i) {
-        Ok(key) => out.push(Probe {
-            id: "inco",
-            display_name: "Inco",
-            cred_resolved: true,
-            cred_error: None,
-            fetch: Some(
-                IncoProvider::new(key, i.base_url.clone(), Some("Inco".to_string())).fetch(ctx),
-            ),
-        }),
-        Err(e) => out.push(Probe {
-            id: "inco",
-            display_name: "Inco",
-            cred_resolved: false,
-            cred_error: Some(e.to_string()),
-            fetch: None,
-        }),
-    }
-    out
+        .collect()
 }
 
 /// Enable every provider whose credential can be resolved on this machine,
@@ -817,28 +737,13 @@ pub fn probe(ctx: &FetchContext, cfg: &Config) -> Vec<Probe> {
 /// explicit provider list, so a meter appears for each provider that is
 /// actually logged in / keyed — and no meter for the rest.
 pub fn auto_detect() -> Vec<ProviderCfg> {
-    let mut out = Vec::new();
-    match AnthropicProvider::resolve_token(&AnthropicCfg::default()) {
-        Ok(_) => out.push(ProviderCfg::Anthropic(AnthropicCfg::default())),
-        Err(_) => {}
-    }
-    match OpenAiProvider::resolve_creds(&OpenAiCfg::default()) {
-        Ok(_) => out.push(ProviderCfg::OpenAi(OpenAiCfg::default())),
-        Err(_) => {}
-    }
-    match DeepSeekProvider::resolve_key(&DeepSeekCfg::default()) {
-        Ok(_) => out.push(ProviderCfg::DeepSeek(DeepSeekCfg::default())),
-        Err(_) => {}
-    }
-    match OpenRouterProvider::resolve_key(&OpenRouterCfg::default()) {
-        Ok(_) => out.push(ProviderCfg::OpenRouter(OpenRouterCfg::default())),
-        Err(_) => {}
-    }
-    match IncoProvider::resolve_key(&IncoCfg::default()) {
-        Ok(_) => out.push(ProviderCfg::Inco(IncoCfg::default())),
-        Err(_) => {}
-    }
-    out
+    // One row per known kind, in `KINDS` order; `detect` resolves the default
+    // credential, so a provider appears only when this machine is logged in.
+    KINDS
+        .iter()
+        .filter(|k| (k.detect)().is_ok())
+        .map(|k| (k.default_cfg)())
+        .collect()
 }
 
 #[cfg(test)]
@@ -875,7 +780,7 @@ mod tests {
     struct PresentCfg {
         id: &'static str,
     }
-    impl LiveProvider for PresentCfg {
+    impl PresentCfg {
         fn resolve(&self) -> Option<Box<dyn Provider>> {
             Some(Box::new(Stub { id: self.id }))
         }
@@ -884,7 +789,7 @@ mod tests {
     /// A config variant whose credential is "absent": `resolve()` returns None,
     /// so `live_readings` must skip the provider entirely.
     struct AbsentCfg;
-    impl LiveProvider for AbsentCfg {
+    impl AbsentCfg {
         fn resolve(&self) -> Option<Box<dyn Provider>> {
             None
         }
@@ -917,32 +822,16 @@ mod tests {
         // developer's real login nor a sibling test's sandbox can leak in.
         let (_empty, _env) = crate::creds::sandbox("real_cfg_without_credential");
 
-        let anthropic = AnthropicCfg::default();
-        let openai = OpenAiCfg::default();
-        let deepseek = DeepSeekCfg::default();
-        let openrouter = OpenRouterCfg::default();
-        let inco = IncoCfg::default();
-
-        assert!(
-            anthropic.resolve().is_none(),
-            "Anthropic should not resolve without credentials"
-        );
-        assert!(
-            openai.resolve().is_none(),
-            "OpenAI should not resolve without credentials"
-        );
-        assert!(
-            deepseek.resolve().is_none(),
-            "DeepSeek should not resolve without credentials"
-        );
-        assert!(
-            openrouter.resolve().is_none(),
-            "OpenRouter should not resolve without credentials"
-        );
-        assert!(
-            inco.resolve().is_none(),
-            "Inco should not resolve without credentials"
-        );
+        // D1: `resolve` lives on the `Kind` row now, so this walks the table
+        // rather than an inherent method per config type.
+        for k in KINDS {
+            let cfg = (k.default_cfg)();
+            assert!(
+                (k.resolve)(&cfg).is_none(),
+                "{} should not resolve without credentials",
+                k.display
+            );
+        }
     }
 
     /// With a credential present in config, `resolve()` must hand back a
@@ -954,7 +843,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            anthropic.resolve().is_some(),
+            build_anthropic(&anthropic).is_ok(),
             "an explicit token must resolve to a provider"
         );
 
@@ -963,7 +852,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            deepseek.resolve().is_some(),
+            build_deepseek(&deepseek).is_ok(),
             "an explicit api_key must resolve to a provider"
         );
 
@@ -972,7 +861,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            inco.resolve().is_some(),
+            build_inco(&inco).is_ok(),
             "an explicit api_key must resolve to a provider"
         );
     }
