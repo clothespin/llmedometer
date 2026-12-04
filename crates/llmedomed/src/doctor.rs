@@ -299,21 +299,7 @@ fn status_label(s: Status) -> (&'static str, &'static str) {
 }
 
 fn human_reset(reset: chrono::DateTime<chrono::Utc>) -> String {
-    let delta = reset.signed_duration_since(chrono::Utc::now());
-    if delta.num_seconds() <= 0 {
-        return "now".to_string();
-    }
-    let secs = delta.num_seconds() as i64;
-    let days = secs / 86400;
-    let hours = (secs % 86400) / 3600;
-    let mins = (secs % 3600) / 60;
-    if days > 0 {
-        format!("{}d {}h", days, hours)
-    } else if hours > 0 {
-        format!("{}h {}m", hours, mins)
-    } else {
-        format!("{}m", mins)
-    }
+    llmedometer_core::util::human_countdown(reset, chrono::Utc::now())
 }
 
 fn style(color: bool, _what: &str, text: &str) -> String {

@@ -608,7 +608,10 @@ fn display_name(p: &ProviderCfg) -> String {
 
 /// A `status: Unknown` reading recording why a fetch failed, so displays show
 /// "offline" rather than nothing.
-fn degraded(id: String, display: String, e: &ProviderError) -> MeterReading {
+/// A placeholder reading for a provider whose fetch failed: `Unknown` status,
+/// no windows, and the error in `notes` so the meter stays visible instead of
+/// vanishing ("degrade, don't crash"). The one builder for both live paths.
+pub fn degraded(id: String, display: String, e: &ProviderError) -> MeterReading {
     use llmedometer_core::meter::{Capabilities, Status};
     MeterReading {
         provider: id,

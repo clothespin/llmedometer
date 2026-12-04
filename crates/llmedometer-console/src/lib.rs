@@ -314,23 +314,10 @@ fn bar(pct: f64) -> String {
     s
 }
 
-/// "resets in 2h 14m" or "resets Fri 08:00" style human form.
+/// "resets in 2h 14m" style human form (delegates to the shared
+/// [`llmedometer_core::util::human_countdown`]).
 fn human_reset(reset: DateTime<Utc>, now: DateTime<Utc>) -> String {
-    let delta = reset.signed_duration_since(now);
-    if delta.num_seconds() <= 0 {
-        return "now".to_string();
-    }
-    let secs = delta.num_seconds() as i64;
-    let days = secs / 86400;
-    let hours = (secs % 86400) / 3600;
-    let mins = (secs % 3600) / 60;
-    if days > 0 {
-        format!("{}d {}h", days, hours)
-    } else if hours > 0 {
-        format!("{}h {}m", hours, mins)
-    } else {
-        format!("{}m", mins)
-    }
+    llmedometer_core::util::human_countdown(reset, now)
 }
 
 /// Minimal ANSI styling. When `o.color` is false, returns the text unchanged.

@@ -675,17 +675,9 @@ fn degraded_reading(
     np: &llmedometer_providers::registry::NamedProvider,
     e: ProviderError,
 ) -> llmedometer_core::meter::MeterReading {
-    use llmedometer_core::meter::{Capabilities, MeterReading, Status};
-    MeterReading {
-        provider: np.id.clone(),
-        display_name: np.provider.name(),
-        fetched_at: chrono::Utc::now(),
-        windows: vec![],
-        balance: None,
-        status: Status::Unknown,
-        notes: vec![format!("fetch failed: {e}")],
-        capabilities: Capabilities::default(),
-    }
+    // The same builder the live (watch) path uses — one definition of what a
+    // failed fetch looks like in the store.
+    llmedometer_providers::registry::degraded(np.id.clone(), np.provider.name(), &e)
 }
 
 /// Render the current snapshot in the requested display form.
